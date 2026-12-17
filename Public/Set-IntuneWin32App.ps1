@@ -72,11 +72,18 @@ function Set-IntuneWin32App {
     .PARAMETER ReturnCode
         Provide an array of a single or multiple hash-tables for the Win32 application with return code information.
 
+    .PARAMETER StrictGraph
+        Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
+        Require a matching app and a unique result for each requested category.
+
+    .EXAMPLE
+        Set-IntuneWin32App -ID $appId -StrictGraph -Description $description -WhatIf
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-01-25
-        Updated:     2026-01-01
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2023-01-25) Function created
@@ -84,7 +91,9 @@ function Set-IntuneWin32App {
         1.0.2 - (2023-09-04) Updated with Test-AccessToken function
         1.0.3 - (2026-01-01) Added DetectionRule parameter with comprehensive validation (PR #197)
         1.0.4 - (2026-01-01) Added CategoryName, Icon, Install/Uninstall commands, RestartBehavior, MaximumInstallationTimeInMinutes, RequirementRule, AdditionalRequirementRule, and ReturnCode parameters with validation (PR #202)
+        1.0.5 - (2026-12-16) Stop on inconclusive lookups and ambiguous updates in strict mode.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, HelpMessage = "Specify the ID of the targeted Win32 application where changes will be applied.")]
@@ -181,11 +190,14 @@ function Set-IntuneWin32App {
 
         [parameter(Mandatory = $false, HelpMessage = "Provide an array of a single or multiple hash-tables for the Win32 application with return code information.")]
         [ValidateNotNullOrEmpty()]
-        [System.Collections.Hashtable[]]$ReturnCode
+        [System.Collections.Hashtable[]]$ReturnCode,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
@@ -195,7 +207,7 @@ function Set-IntuneWin32App {
     Process {
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+        $Win32App = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
         if ($null -ne $Win32App) {
             $Win32AppID = $Win32App.id
 
@@ -246,10 +258,19 @@ function Set-IntuneWin32App {
                 foreach ($CategoryNameItem in $CategoryName) {
                     Write-Verbose -Message "Querying for category: $($CategoryNameItem)"
                     try {
-                        $Category = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$([System.Web.HttpUtility]::UrlEncode($CategoryNameItem))'" -ErrorAction "Stop"
+                        $encodedName = if ($StrictGraph) {
+                            [uri]::EscapeDataString($CategoryNameItem.Replace("'", "''"))
+                        }
+                        else {
+                            [System.Web.HttpUtility]::UrlEncode($CategoryNameItem)
+                        }
+                        $Category = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$encodedName'" -ErrorAction "Stop" -Collection -StrictGraph:$StrictGraph
                         
+                        if ($StrictGraph -and (@($Category).Count -ne 1 -or $Category.displayName -isnot [string] -or $Category.displayName -ne $CategoryNameItem)) {
+                            throw "Expected one category named '$CategoryNameItem'."
+                        }
                         if ($null -ne $Category) {
-                            if ($Category.Count -eq 1) {
+                            if ($StrictGraph -or $Category.Count -eq 1) {
                                 $PSObject = [PSCustomObject]@{
                                     "@odata.type" = "#microsoft.graph.mobileAppCategory"
                                     id = $Category.id
@@ -267,6 +288,7 @@ function Set-IntuneWin32App {
                         }
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Warning -Message "Error querying category '$($CategoryNameItem)': $($_.Exception.Message)"
                     }
                 }
@@ -306,13 +328,17 @@ function Set-IntuneWin32App {
                 
                 # Validate requirement rule is an OrderedDictionary
                 if ($RequirementRule -isnot [System.Collections.Specialized.OrderedDictionary]) {
-                    Write-Warning -Message "RequirementRule must be of type OrderedDictionary. Use New-IntuneWin32AppRequirementRule function to create requirement rules."
+                    $validationMessage = "RequirementRule must be of type OrderedDictionary. Use New-IntuneWin32AppRequirementRule function to create requirement rules."
+                    if ($StrictGraph) { throw $validationMessage }
+                    Write-Warning -Message $validationMessage
                     break
                 }
                 
                 # Validate @odata.type property exists
                 if (-not $RequirementRule.Contains("@odata.type")) {
-                    Write-Warning -Message "RequirementRule is missing required '@odata.type' property."
+                    $validationMessage = "RequirementRule is missing required '@odata.type' property."
+                    if ($StrictGraph) { throw $validationMessage }
+                    Write-Warning -Message $validationMessage
                     break
                 }
                 
@@ -346,12 +372,16 @@ function Set-IntuneWin32App {
                 # Validate each additional requirement rule
                 foreach ($Rule in $AdditionalRequirementRule) {
                     if ($Rule -isnot [System.Collections.Specialized.OrderedDictionary]) {
-                        Write-Warning -Message "AdditionalRequirementRule must contain OrderedDictionary objects. Use New-IntuneWin32AppRequirementRule* functions."
+                        $validationMessage = "AdditionalRequirementRule must contain OrderedDictionary objects. Use New-IntuneWin32AppRequirementRule* functions."
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     
                     if (-not $Rule.Contains("@odata.type")) {
-                        Write-Warning -Message "AdditionalRequirementRule is missing required '@odata.type' property."
+                        $validationMessage = "AdditionalRequirementRule is missing required '@odata.type' property."
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                 }
@@ -369,18 +399,24 @@ function Set-IntuneWin32App {
                 foreach ($ReturnCodeItem in $ReturnCode) {
                     # Validate return code structure
                     if (-not $ReturnCodeItem.ContainsKey("returnCode")) {
-                        Write-Warning -Message "ReturnCode object missing required 'returnCode' property"
+                        $validationMessage = "ReturnCode object missing required 'returnCode' property"
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     if (-not $ReturnCodeItem.ContainsKey("type")) {
-                        Write-Warning -Message "ReturnCode object missing required 'type' property"
+                        $validationMessage = "ReturnCode object missing required 'type' property"
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     
                     # Validate return code type
                     $ValidReturnCodeTypes = @("failed", "success", "softReboot", "hardReboot", "retry")
                     if ($ReturnCodeItem["type"] -notin $ValidReturnCodeTypes) {
-                        Write-Warning -Message "Invalid return code type: $($ReturnCodeItem['type']). Valid types are: $($ValidReturnCodeTypes -join ', ')"
+                        $validationMessage = "Invalid return code type: $($ReturnCodeItem['type']). Valid types are: $($ValidReturnCodeTypes -join ', ')"
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     
@@ -406,26 +442,34 @@ function Set-IntuneWin32App {
                 foreach ($Rule in $DetectionRule) {
                     # Check if rule is an OrderedDictionary
                     if ($Rule -isnot [System.Collections.Specialized.OrderedDictionary]) {
-                        Write-Warning -Message "Detection rule must be of type OrderedDictionary. Use New-IntuneWin32AppDetectionRule* functions to create detection rules."
+                        $validationMessage = "Detection rule must be of type OrderedDictionary. Use New-IntuneWin32AppDetectionRule* functions to create detection rules."
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     
                     # Check if rule has @odata.type property
                     if (-not $Rule.Contains("@odata.type")) {
-                        Write-Warning -Message "Detection rule is missing required '@odata.type' property. Use New-IntuneWin32AppDetectionRule* functions to create detection rules."
+                        $validationMessage = "Detection rule is missing required '@odata.type' property. Use New-IntuneWin32AppDetectionRule* functions to create detection rules."
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                     
                     # Validate @odata.type value
                     if ($Rule["@odata.type"] -notin $ValidDetectionTypes) {
-                        Write-Warning -Message "Invalid detection rule type: $($Rule['@odata.type']). Valid types are: $($ValidDetectionTypes -join ', ')"
+                        $validationMessage = "Invalid detection rule type: $($Rule['@odata.type']). Valid types are: $($ValidDetectionTypes -join ', ')"
+                        if ($StrictGraph) { throw $validationMessage }
+                        Write-Warning -Message $validationMessage
                         break
                     }
                 }
                 
                 # Validate that correct detection rules have been passed on command line, only 1 PowerShell script based detection rule is allowed
                 if (($DetectionRule.'@odata.type' -contains "#microsoft.graph.win32LobAppPowerShellScriptDetection") -and (@($DetectionRule).'@odata.type'.Count -gt 1)) {
-                    Write-Warning -Message "Multiple PowerShell Script detection rules were detected, this is not a supported configuration"
+                    $validationMessage = "Multiple PowerShell Script detection rules were detected, this is not a supported configuration"
+                    if ($StrictGraph) { throw $validationMessage }
+                    Write-Warning -Message $validationMessage
                     break
                 }
                 
@@ -435,14 +479,25 @@ function Set-IntuneWin32App {
             }
 
             try {
+                # Preserve legacy verbose output unless preview or confirmation is requested.
+                $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+                if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, 'Update Win32 app')) { return }
                 # Attempt to call Graph and update Win32 app
-                $Win32AppResponse = Invoke-MSGraphOperation -Patch -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)" -Body ($Win32AppBody | ConvertTo-Json -Depth 3) -ErrorAction "Stop"
+                $Win32AppResponse = Invoke-MSGraphOperation -Patch -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)" -Body ($Win32AppBody | ConvertTo-Json -Depth 3) -ErrorAction "Stop" -StrictGraph:$StrictGraph
+                if ($StrictGraph -and $null -ne $Win32AppResponse) {
+                    $type = $Win32AppResponse.'@odata.type'
+                    $wrongType = $null -ne $type -and ($type -isnot [string] -or $type -ne '#microsoft.graph.win32LobApp')
+                    if ($wrongType -or $Win32AppResponse.id -isnot [string] -or $Win32AppResponse.id -ne $Win32AppID) {
+                        throw (Get-GraphErrorRecord -ErrorId GraphWriteOutcomeUnknown -Method PATCH -Detail 'Unexpected app in the update response.')
+                    }
+                }
                 Write-Verbose -Message "Successfully updated Win32 app object with ID: $($Win32AppID)"
                 
                 # Return the updated app object
                 return $Win32AppResponse
             }
             catch [System.Exception] {
+                if ($StrictGraph) { throw }
                 Write-Warning -Message "An error occurred while update Win32 app object. Error message: $($_.Exception.Message)"
                 throw
             }

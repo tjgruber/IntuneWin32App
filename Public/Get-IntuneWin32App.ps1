@@ -16,11 +16,18 @@ function Get-IntuneWin32App {
     .PARAMETER ID
         Specify the ID for a Win32 application.
 
+    .PARAMETER StrictGraph
+        Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
+        Buffer results until all matching app details have been retrieved.
+
+    .EXAMPLE
+        Get-IntuneWin32App -ID $appId -StrictGraph
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2023-09-04
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -29,7 +36,9 @@ function Get-IntuneWin32App {
         1.0.3 - (2021-08-31) Updated to use new authentication header
         1.0.4 - (2023-09-02) Updated to use new Invoke-MSGraphOperation function instead of Invoke-IntuneGraphRequest (fixes issue #78)
         1.0.5 - (2023-09-04) Updated with Test-AccessToken function
+        1.0.6 - (2026-12-16) Require complete, matching Graph responses in strict mode.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = "Default")]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the display name for a Win32 application.")]
@@ -38,11 +47,14 @@ function Get-IntuneWin32App {
 
         [parameter(Mandatory = $true, ParameterSetName = "ID", HelpMessage = "Specify the ID for a Win32 application.")]
         [ValidateNotNullOrEmpty()]
-        [string]$ID
+        [string]$ID,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
@@ -53,15 +65,22 @@ function Get-IntuneWin32App {
         switch ($PSCmdlet.ParameterSetName) {
             "DisplayName" {
                 $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
-                $Win32MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
-                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
+                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
                     Write-Verbose -Message "Retrieved $($Win32MobileApps.Count) total Win32 apps from tenant"
+                    if ($StrictGraph) {
+                        foreach ($item in $Win32MobileApps) {
+                            if ($item.displayName -isnot [string] -or [string]::IsNullOrWhiteSpace($item.displayName)) {
+                                throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Missing app display name.')
+                            }
+                        }
+                    }
                     Write-Verbose -Message "Filtering for Win32 apps matching displayName using pattern: *$($DisplayName)*"
                     $Win32MobileApps = $Win32MobileApps | Where-Object { $_.displayName -like "*$($DisplayName)*" }
-                    if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
+                    if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
                         Write-Verbose -Message "Found $($Win32MobileApps.Count) app(s) matching the display name filter"
                         foreach ($Win32MobileApp in $Win32MobileApps) {
-                            $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)"
+                            $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
                             $Win32AppList.Add($Win32App)
                         }
 
@@ -81,7 +100,7 @@ function Get-IntuneWin32App {
                 return @()
             }
             "ID" {
-                $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+                $Win32App = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
 
                 # Handle return value - return null if not found
                 if ($null -ne $Win32App) {
@@ -94,10 +113,10 @@ function Get-IntuneWin32App {
             }
             default {
                 $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
-                $Win32MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
-                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
+                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
                     foreach ($Win32MobileApp in $Win32MobileApps) {
-                        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)"
+                        $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
                         $Win32AppList.Add($Win32App)
                     }
 

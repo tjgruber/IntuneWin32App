@@ -15,17 +15,21 @@ function Invoke-AzureCopyUtility {
     .PARAMETER Resource
         Specify the Storage Account files Uri for renewal if process takes a long time.
 
+    .PARAMETER StrictGraph
+        Stop on failed or incomplete Graph requests and prevent automatic retries of ambiguous writes.
 
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2022-10-02
-        Updated:     2023-01-20
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2022-10-02) Function created
         1.0.1 - (2023-01-20) Added parameter switch to support scenario explained in issue #64
-    #>    
+        1.0.2 - (2026-12-16) Preserve strict Graph errors during transfer.
+    #>
+
     param(
         [parameter(Mandatory = $true, HelpMessage = "Specify the Storage Account Uri.")]
         [ValidateNotNullOrEmpty()]
@@ -42,7 +46,10 @@ function Invoke-AzureCopyUtility {
         [parameter(Mandatory = $true, HelpMessage = "Specify the Storage Account files Uri for renewal if process takes a long time.")]
         [ValidateNotNullOrEmpty()]
         [ValidateSet("Hidden", "NoNewWindow")]
-        [string]$WindowStyle
+        [string]$WindowStyle,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Process {
         # Download URL for AzCopy.exe
@@ -54,7 +61,7 @@ function Invoke-AzureCopyUtility {
         # Construct expected path to AzCopy utility
         $AzCopyPath = Resolve-Path -Path (Join-Path -Path $env:TEMP -ChildPath "AzCopy\azcopy_windows_amd64*") -ErrorAction "SilentlyContinue" | Select-Object -ExpandProperty "Path"
 
-        if ($AzCopyPath -eq $null) {
+        if ($null -eq $AzCopyPath) {
             try {
                 # Download AzCopy.exe if not present in context temporary folder
                 Write-Verbose -Message "Unable to detect AzCopy.exe in specified location, attempting to download to: $($env:TEMP)"
@@ -92,16 +99,23 @@ function Invoke-AzureCopyUtility {
                     # Wait for 10 seconds until next loop conditional statement check occurs
                     Start-Sleep -Seconds 10
 
+                    # Do not renew a completed upload if the timer expired during the wait.
+                    if ($StrictGraph -and $TransferOperation.HasExited) { break }
+
                     # Ensure the SAS Uri is renewed
                     if ($SASRenewalTimer.ElapsedMilliseconds -ge 450000) {
                         Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
-                        $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource
+                        $null = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -StrictGraph:$StrictGraph
                         $SASRenewalTimer.Restart()
                     }
                 }
                 until ($TransferOperation.HasExited -eq $true)
+                if ($StrictGraph -and $TransferOperation.ExitCode -ne 0) {
+                    throw "AzCopy exited with code $($TransferOperation.ExitCode)."
+                }
             }
             catch [System.Exception] {
+                if ($StrictGraph) { throw }
                 throw "$($MyInvocation.MyCommand): AzCopy.exe file transfer failed. Error message: $($_.Exception.Message)"
             }
             finally {

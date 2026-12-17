@@ -48,11 +48,18 @@ function Add-IntuneWin32AppAssignmentAllUsers {
     .PARAMETER FilterMode
         Specify the filter mode of the specified Filter, e.g. Include or Exclude.
 
+    .PARAMETER StrictGraph
+        Stop on authentication errors, incomplete reads or ambiguous writes.
+        Require an exact, unique filter name with mode and check duplicates by intent.
+
+    .EXAMPLE
+        Add-IntuneWin32AppAssignmentAllUsers -ID $appId -StrictGraph -Intent required -WhatIf
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-20
-        Updated:     2023-09-04
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2020-09-20) Function created
@@ -60,7 +67,9 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         1.0.2 - (2021-08-31) Updated to use new authentication header
         1.0.3 - (2023-09-04) Updated with Test-AccessToken function
         1.0.4 - (2026-01-18) Added AutoUpdateSupersededApps parameter for automatic supersedence updates
+        1.0.5 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, HelpMessage = "Specify the ID for a Win32 application.")]
@@ -124,35 +133,57 @@ function Add-IntuneWin32AppAssignmentAllUsers {
 
         [parameter(Mandatory = $false, HelpMessage = "Specify the filter mode of the specified Filter, e.g. Include or Exclude.")]
         [ValidateSet("Include", "Exclude")]
-        [string]$FilterMode
+        [string]$FilterMode,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
         # Set script variable for error action preference
         $ErrorActionPreference = "Stop"
 
+        if ($StrictGraph) {
+            if (-not (Test-GraphResourceId -Id $ID)) { throw 'Specify one valid app ID.' }
+            if ([bool]$FilterName -ne [bool]$FilterMode) { throw 'Specify FilterName and FilterMode together.' }
+        }
+
         # Validate that AutoUpdateSupersededApps is only allowed with Intent equals available
         if ($PSBoundParameters["AutoUpdateSupersededApps"]) {
             if ($PSBoundParameters["Intent"] -ne "available") {
+                if ($StrictGraph) { throw 'AutoUpdateSupersededApps requires the available intent.' }
                 Write-Warning -Message "Validation failed for parameter input, AutoUpdateSupersededApps is only allowed with Intent equals available."; break
             }
+        }
+
+        # PowerShell binds offset timestamps as local DateTime values.
+        # In UTC mode, recover the instant before comparing or serializing it.
+        if ($StrictGraph -and -not $UseLocalTime) {
+            if ($AvailableTime.Kind -eq [DateTimeKind]::Local) { $AvailableTime = $AvailableTime.ToUniversalTime() }
+            if ($DeadlineTime.Kind -eq [DateTimeKind]::Local) { $DeadlineTime = $DeadlineTime.ToUniversalTime() }
+        }
+        if ($StrictGraph -and $PSBoundParameters.ContainsKey('AvailableTime') -and
+            $PSBoundParameters.ContainsKey('DeadlineTime') -and $DeadlineTime -lt $AvailableTime) {
+            throw 'DeadlineTime cannot precede AvailableTime.'
         }
 
         # Validate that Available parameter input datetime object is in the past if the Deadline parameter is not passed on the command line
         if ($PSBoundParameters["AvailableTime"]) {
             if (-not($PSBoundParameters["DeadlineTime"])) {
-                if ($AvailableTime -gt (Get-Date).AddDays(-1)) {
+                $now = if ($StrictGraph -and -not $UseLocalTime) { [DateTime]::UtcNow } else { Get-Date }
+                if ($AvailableTime -gt $now.AddDays(-1)) {
+                    if ($StrictGraph) { throw 'AvailableTime must be at least one day in the past when DeadlineTime is omitted.' }
                     Write-Warning -Message "Validation failed for parameter input, available date time needs to be before the current used 'as soon as possible' deadline date and time, with a offset of 1 day"; break
                 }
             }
         }
 
         # Validate that Deadline parameter input datetime object is in the future if the Available parameter is not passed on the command line
-        if ($PSBoundParameters["DeadlineTime"]) {
+        if (-not $StrictGraph -and $PSBoundParameters["DeadlineTime"]) {
             if (-not($PSBoundParameters["AvailableTime"])) {
                 if ($DeadlineTime -lt (Get-Date)) {
                     Write-Warning -Message "Validation failed for parameter input, deadline date time needs to be after the current used 'as soon as possible' available date and time"; break
@@ -179,7 +210,14 @@ function Add-IntuneWin32AppAssignmentAllUsers {
     }
     Process {
         # Get Filter object if parameter is passed on command line
-        if ($PSBoundParameters["FilterName"]) {
+        if ($StrictGraph) {
+            $AssignmentFilter = $null
+            if ($FilterName) {
+                $AssignmentFilter = Resolve-IntuneAssignmentFilter -FilterName $FilterName
+                $FilterMode = $FilterMode.ToLowerInvariant()
+            }
+        }
+        elseif ($PSBoundParameters["FilterName"]) {
             # Ensure Filter mode is lowercase
             $FilterMode = $FilterMode.ToLower()
 
@@ -199,7 +237,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
 
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+        $Win32App = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
         if ($null -ne $Win32App) {
             $Win32AppID = $Win32App.id
 
@@ -237,7 +275,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
             if (($PSBoundParameters["AvailableTime"]) -and (-not($PSBoundParameters["DeadlineTime"]))) {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
-                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime)
+                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime -PreservePrecision:$StrictGraph)
                     "deadlineDateTime" = $null
                 }
             }
@@ -247,7 +285,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
                     "startDateTime" = $null
-                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime)
+                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime -PreservePrecision:$StrictGraph)
                 }
             }
 
@@ -255,8 +293,8 @@ function Add-IntuneWin32AppAssignmentAllUsers {
             if (($PSBoundParameters["AvailableTime"]) -and ($PSBoundParameters["DeadlineTime"])) {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
-                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime)
-                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime)
+                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime -PreservePrecision:$StrictGraph)
+                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime -PreservePrecision:$StrictGraph)
                 }
             }
 
@@ -272,21 +310,29 @@ function Add-IntuneWin32AppAssignmentAllUsers {
                     }
                 }
                 else {
+                    if ($StrictGraph) { throw 'The app does not support the requested restart settings.' }
                     Write-Warning -Message "Win32 app was not configured for restart settings, ensure restart behavior is configured with 'Based on return code'"
                 }
             }
 
-            $DuplicateAssignment = Test-IntuneWin32AppAssignment -ID $Win32AppID -Target "AllUsers"
+            $DuplicateAssignment = Test-IntuneWin32AppAssignment -ID $Win32AppID -Target "AllUsers" -Intent $Intent -StrictGraph:$StrictGraph
             if ($DuplicateAssignment -eq $false) {
                 try {
+                    # Preserve legacy verbose output unless preview or confirmation is requested.
+                    $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+                    if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, 'Add AllUsers assignment')) { return }
                     # Attempt to call Graph and create new assignment for Win32 app
-                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Body ($Win32AppAssignmentBody | ConvertTo-Json) -ErrorAction Stop
+                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Post -RequireId -StrictGraph:$StrictGraph -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Body ($Win32AppAssignmentBody | ConvertTo-Json) -ErrorAction Stop
+                    if ($StrictGraph) {
+                        Assert-GraphAssignmentResponse -Response $Win32AppAssignmentResponse -Requested $Win32AppAssignmentBody
+                    }
                     if ($Win32AppAssignmentResponse.id) {
                         Write-Verbose -Message "Successfully created Win32 app assignment with ID: $($Win32AppAssignmentResponse.id)"
                         Write-Output -InputObject $Win32AppAssignmentResponse
                     }
                 }
                 catch [System.Exception] {
+                    if ($StrictGraph) { throw }
                     Write-Warning -Message "An error occurred while creating a Win32 app assignment: $($TargetFilePath). Error message: $($_.Exception.Message)"
                 }
             }

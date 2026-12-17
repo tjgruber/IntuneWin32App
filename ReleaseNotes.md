@@ -1,5 +1,15 @@
 # Release notes for IntuneWin32App module
 
+## Unreleased
+
+- Added per-call `-StrictGraph` handling for sign-in, app management and assignment commands. Failed reads terminate without returning partial results. Ambiguous Graph writes stop with `GraphWriteOutcomeUnknown`. GET service retries and throttling retries with a valid `Retry-After` remain available.
+- Added `-CreatedAppId` to capture a new app ID before subsequent operations finish.
+- Added direct group assignment filtering by `-FilterID` and mode. Strict duplicate checks distinguish inclusion, exclusion and intent.
+- Strict assignment reads expose `AppID` and `AssignmentID`. Use `Remove-IntuneWin32AppAssignmentById -AppID $appId -AssignmentID $assignmentId` for exact removal.
+- Explicit bulk removal uses `Remove-IntuneWin32AppAssignment -ID $appId -AllAssignments`. Strict calls require that switch. The legacy bulk command keeps its scope. App and assignment commands that support strict Graph handling now honor `-WhatIf` and `-Confirm`.
+- Strict assignment reads and pre-write checks reject inconsistent filter modes and IDs.
+- Added offline tests covering both default and strict handling.
+
 ## 1.5.0
 
 ### Major Code Quality Improvements

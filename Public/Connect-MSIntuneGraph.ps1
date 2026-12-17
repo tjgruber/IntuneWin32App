@@ -34,11 +34,19 @@ function Connect-MSIntuneGraph {
     .PARAMETER Scopes
         Specify the permission scopes to request. Defaults include DeviceManagementApps.ReadWrite.All, DeviceManagementConfiguration.ReadWrite.All, DeviceManagementRBAC.Read.All, Group.Read.All, and offline_access for full module functionality.
 
+    .PARAMETER StrictGraph
+        Throw and clear sign-in state if authentication fails after parameter binding.
+        Always stop on a failed call. Parameter binding errors occur before the command runs.
+        A requested refresh must succeed without falling back to an interactive sign-in.
+
+    .EXAMPLE
+        $header = Connect-MSIntuneGraph -TenantID $tenantId -ClientID $clientId -ClientSecret $secret -StrictGraph
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-08-31
-        Updated:     2026-01-18
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2021-08-31) Script created
@@ -53,7 +61,9 @@ function Connect-MSIntuneGraph {
         1.0.9 - (2026-01-18) Implemented native client certificate authentication using New-ClientCertificateAccessToken function - completes all OAuth 2.0 flows without external dependencies
         1.1.0 - (2026-01-18) Fixed Issue #208: Ensured offline_access scope is included in token refresh requests to maintain refresh token continuity
         1.1.1 - (2026-01-18) Added Scopes parameter to allow users to customize requested permissions while providing sensible defaults for full module functionality
+        1.1.2 - (2026-12-16) Add opt-in terminating sign-in failures and guard against stale credentials.
     #>
+
     [CmdletBinding(DefaultParameterSetName = "Interactive")]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "Interactive", HelpMessage = "Specify the tenant name or ID, e.g. tenant.onmicrosoft.com or <GUID>.")]
@@ -96,7 +106,10 @@ function Connect-MSIntuneGraph {
 
         [parameter(Mandatory = $false, HelpMessage = "Array of permission scopes to request.")]
         [ValidateNotNullOrEmpty()]
-        [string[]]$Scopes = @("DeviceManagementApps.ReadWrite.All", "DeviceManagementConfiguration.ReadWrite.All", "DeviceManagementRBAC.Read.All", "Group.Read.All", "offline_access")
+        [string[]]$Scopes = @("DeviceManagementApps.ReadWrite.All", "DeviceManagementConfiguration.ReadWrite.All", "DeviceManagementRBAC.Read.All", "Group.Read.All", "offline_access"),
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
         # Determine the correct RedirectUri (also known as Reply URL) for OAuth authentication
@@ -117,31 +130,42 @@ function Connect-MSIntuneGraph {
         Write-Verbose -Message "Using authentication flow: $($PSCmdlet.ParameterSetName)"
 
         try {
+            $headerOptions = @{}
+            if ($StrictGraph) {
+                $headerOptions.RefreshClientID = $ClientID
+            }
+
             # Handle token refresh if requested and refresh token is available
             if ($PSBoundParameters.ContainsKey("Refresh") -and $Refresh) {
-                if ($null -ne $Global:AccessToken -and $Global:AccessToken.PSObject.Properties["RefreshToken"] -and -not [string]::IsNullOrEmpty($Global:AccessToken.RefreshToken)) {
+                $previousToken = $Global:AccessToken
+                if ($StrictGraph -and ($Global:AccessTokenTenantID -ne $TenantID -or $previousToken.client_id -ne $ClientID)) {
+                    throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed)
+                }
+                if ($null -ne $previousToken -and $previousToken.PSObject.Properties["RefreshToken"] -and -not [string]::IsNullOrEmpty($previousToken.RefreshToken)) {
                     Write-Verbose -Message "Refresh parameter specified and refresh token available, attempting silent token refresh"
                     try {
-                        $RefreshScopes = if ($Global:AccessToken.PSObject.Properties["Scopes"]) { 
-                            $Global:AccessToken.Scopes 
+                        $RefreshScopes = if ($previousToken.PSObject.Properties["Scopes"]) {
+                            $previousToken.Scopes
                         }
                         else { 
                             $Scopes
                         }
-                        Update-AccessTokenFromRefreshToken -TenantID $TenantID -ClientID $ClientID -RefreshToken $Global:AccessToken.RefreshToken -Scopes $RefreshScopes
+                        Update-AccessTokenFromRefreshToken -TenantID $TenantID -ClientID $ClientID -RefreshToken $previousToken.RefreshToken -Scopes $RefreshScopes
                         Write-Verbose -Message "Successfully refreshed access token silently"
                         
                         # Construct the required authentication header
-                        $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken
+                        $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken @headerOptions
                         Write-Verbose -Message "Successfully constructed authentication header"
                         
                         return $Global:AuthenticationHeader
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Warning -Message "Silent token refresh failed: $($_). Falling back to interactive authentication"
                     }
                 }
                 else {
+                    if ($StrictGraph) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
                     Write-Verbose -Message "Refresh parameter specified but no refresh token available, proceeding with standard authentication"
                 }
             }
@@ -152,10 +176,10 @@ function Connect-MSIntuneGraph {
                     Write-Verbose -Message "Using New-DelegatedAccessToken for interactive authentication"
                     try {
                         New-DelegatedAccessToken -TenantID $TenantID -ClientID $ClientID -RedirectUri $RedirectUri -Scopes $Scopes
-                        $Global:AccessTokenTenantID = $TenantID
                         Write-Verbose -Message "Successfully retrieved access token using New-DelegatedAccessToken"
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Error -Message "An error occurred while retrieving access token using interactive authentication: $($_)"
                         return
                     }
@@ -164,10 +188,10 @@ function Connect-MSIntuneGraph {
                     Write-Verbose -Message "Using New-DeviceCodeAccessToken for device code authentication"
                     try {
                         New-DeviceCodeAccessToken -TenantID $TenantID -ClientID $ClientID -Scopes $Scopes
-                        $Global:AccessTokenTenantID = $TenantID
                         Write-Verbose -Message "Successfully retrieved access token using New-DeviceCodeAccessToken"
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Error -Message "An error occurred while retrieving access token using device code authentication: $($_)"
                         return
                     }
@@ -176,10 +200,10 @@ function Connect-MSIntuneGraph {
                     Write-Verbose -Message "Using New-ClientCredentialsAccessToken for client secret authentication"
                     try {
                         New-ClientCredentialsAccessToken -TenantID $TenantID -ClientID $ClientID -ClientSecret $ClientSecret
-                        $Global:AccessTokenTenantID = $TenantID
                         Write-Verbose -Message "Successfully retrieved access token using client credentials"
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Error -Message "An error occurred while retrieving access token using client credentials: $($_)"
                         return
                     }
@@ -187,16 +211,19 @@ function Connect-MSIntuneGraph {
                 "ClientCert" {
                     Write-Verbose -Message "Using New-ClientCertificateAccessToken for client certificate authentication"
                     try {
-                        New-ClientCertificateAccessToken -TenantID $TenantID -ClientID $ClientID -ClientCertificate $ClientCert
-                        $Global:AccessTokenTenantID = $TenantID
+                        $certificateToken = New-ClientCertificateAccessToken -TenantID $TenantID -ClientID $ClientID -ClientCertificate $ClientCert
+                        if (-not $StrictGraph) { $certificateToken }
                         Write-Verbose -Message "Successfully retrieved access token using client certificate"
                     }
                     catch {
+                        if ($StrictGraph) { throw }
                         Write-Error -Message "An error occurred while retrieving access token using client certificate: $($_)"
                         return
                     }
                 }
             }
+
+            $Global:AccessTokenTenantID = $TenantID
 
             try {
                 # Validate that access token was successfully retrieved
@@ -206,17 +233,23 @@ function Connect-MSIntuneGraph {
                 }
                 
                 # Construct the required authentication header
-                $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken
+                $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken @headerOptions
                 Write-Verbose -Message "Successfully constructed authentication header"
 
                 # Handle return value
                 return $Global:AuthenticationHeader
             }
             catch {
+                if ($StrictGraph) { throw }
                 Write-Warning -Message "An error occurred while attempting to construct authentication header: $($_)"
             }
         }
         catch {
+            if ($StrictGraph) {
+                # A later call in this runspace must not reuse the previous sign-in.
+                Clear-Variable -Name AuthenticationHeader, AccessToken, AccessTokenTenantID -Scope Global -ErrorAction SilentlyContinue
+                throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed)
+            }
             Write-Warning -Message "An error occurred while constructing parameter input for access token retrieval: $($_)"
         }
     }

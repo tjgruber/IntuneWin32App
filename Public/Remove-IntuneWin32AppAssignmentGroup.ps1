@@ -15,15 +15,24 @@ function Remove-IntuneWin32AppAssignmentGroup {
     .PARAMETER GroupID
         Specify the ID for a group.
 
+    .PARAMETER StrictGraph
+        Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
+        For strict removal specify the app by ID.
+
+    .EXAMPLE
+        Remove-IntuneWin32AppAssignmentGroup -ID $appId -StrictGraph -GroupID $groupId -WhatIf
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-09-20
-        Updated:     2023-09-20
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2023-09-20) Function created
+        1.0.1 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the display name for a Win32 application.")]
@@ -37,13 +46,22 @@ function Remove-IntuneWin32AppAssignmentGroup {
         [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the ID for a group.")]
         [parameter(Mandatory = $true, ParameterSetName = "ID")]
         [ValidateNotNullOrEmpty()]
-        [string]$GroupID
+        [string]$GroupID,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
+
+        if ($StrictGraph -and ($PSCmdlet.ParameterSetName -ne 'ID' -or -not (Test-GraphResourceId -Id $ID))) {
+            throw 'Strict removal requires one valid app ID.'
+        }
+
+        if ($StrictGraph -and -not (Test-GraphResourceId -Id $GroupID)) { throw 'Specify one valid group ID.' }
 
         # Set script variable for error action preference
         $ErrorActionPreference = "Stop"
@@ -72,20 +90,27 @@ function Remove-IntuneWin32AppAssignmentGroup {
             }
         }
 
+        # Preserve legacy verbose output unless preview or confirmation is requested.
+        $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+        if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, "Remove assignments for group $GroupID")) { return }
         if (-not([string]::IsNullOrEmpty($Win32AppID))) {
             try {
                 # Attempt to call Graph and retrieve all assignments for Win32 app
-                $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -ErrorAction "Stop"
-                if ($null -ne $Win32AppAssignmentResponse -and $Win32AppAssignmentResponse.Count -gt 0) {
+                $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Collection -StrictGraph:$StrictGraph -ErrorAction "Stop"
+                if ($StrictGraph) {
+                    foreach ($item in $Win32AppAssignmentResponse) { Assert-GraphAssignment -Assignment $item }
+                }
+                if ($null -ne $Win32AppAssignmentResponse -and ($StrictGraph -or $Win32AppAssignmentResponse.Count -gt 0)) {
                     # Process each assignment for removal
                     foreach ($Win32AppAssignment in $Win32AppAssignmentResponse) {
                         if ($Win32AppAssignment.target.groupId -eq $GroupID) {
                             try {
                                 # Remove current assignment
                                 Write-Verbose -Message "Attempting to remove Win32 app assignment with ID: $($Win32AppAssignment.id)"
-                                $Win32AppAssignmentRemoveResponse = Invoke-MSGraphOperation -Delete -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments/$($Win32AppAssignment.id)" -ErrorAction "Stop"
+                                $null = Invoke-MSGraphOperation -Delete -StrictGraph:$StrictGraph -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments/$($Win32AppAssignment.id)" -ErrorAction "Stop"
                             }
                             catch [System.Exception] {
+                                if ($StrictGraph) { throw }
                                 Write-Warning -Message "An error occurred while removing assignment ID '$($Win32AppAssignment.id)' for app with ID: $($Win32AppID). Error message: $($_.Exception.Message)"
                             }
                         }
@@ -96,6 +121,7 @@ function Remove-IntuneWin32AppAssignmentGroup {
                 }
             }
             catch [System.Exception] {
+                if ($StrictGraph) { throw }
                 Write-Warning -Message "An error occurred while retrieving Win32 app assignments for app with ID: $($Win32AppID). Error message: $($_.Exception.Message)"
             }
         }

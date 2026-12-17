@@ -37,6 +37,8 @@ Currently the following functions are supported in the module:
 - Remove-IntuneWin32AppAssignment
 - Remove-IntuneWin32AppAssignmentAllDevices
 - Remove-IntuneWin32AppAssignmentAllUsers
+- Remove-IntuneWin32AppAssignmentById
+- Remove-IntuneWin32AppAssignmentGroup
 - Remove-IntuneWin32AppDependency
 - Remove-IntuneWin32AppSupersedence
 - Set-IntuneWin32App
@@ -105,6 +107,92 @@ Your Entra ID app registration must have:
 - **Admin consent**: May be required depending on your organization's policies
 
 **Note**: The module automatically requests `offline_access` scope to enable refresh token functionality for long-running sessions.
+
+## Strict Graph requests
+
+Use `-StrictGraph` on each supported call that needs terminating errors and complete results. The option applies to that call and its nested Graph requests. It does not change the defaults for other calls in the session.
+
+| Commands | Behavior with `-StrictGraph` |
+| --- | --- |
+| `Connect-MSIntuneGraph` | Authentication failures after parameter binding clear sign-in state and throw. An explicit refresh requires the same tenant and client and does not fall back to interactive sign-in. |
+| `Get-IntuneWin32App`, `Get-IntuneWin32AppAssignment` | Buffer results through all pages and nested lookups. Reject malformed responses, mismatched IDs, incomplete counts and repeated pages. Assignment results include `AppID` and `AssignmentID`. Resolving group names also requires sufficient group read permissions. |
+| `Add-IntuneWin32App`, `Set-IntuneWin32App`, `Remove-IntuneWin32App` | Stop on failed Graph operations. Specify the app ID for removal. |
+| Assignment add and remove commands for groups, all users and all devices, plus `Remove-IntuneWin32AppAssignment` | Check target identity and intent before adding. Require a complete read for bulk removals. Specify the app ID for removal and add `-AllAssignments` for app-wide removal. |
+
+Stop if sign-in fails. Authentication state is shared within the runspace. Use a fresh session when changing tenants. Default sign-in failures and parameter binding errors can leave an earlier session available.
+
+The app and assignment commands listed here honor `-WhatIf` and `-Confirm` with or without `-StrictGraph`. A preview can still make read requests.
+
+### Handling failures
+
+Strict requests retry GET responses with HTTP 502, 503 or 504. Any method can retry HTTP 429 with a valid `Retry-After` delay or HTTP date. Each page has a limit of ten attempts including the initial request. A write with an uncertain outcome is never automatically repeated. The Graph policy is separate from Azure Storage block transfer retries.
+
+| Error ID | Meaning |
+| --- | --- |
+| `GraphWriteOutcomeUnknown` | A POST, PATCH, PUT or DELETE may have taken effect. Examples include a timeout, lost connection, server error or missing ID on a create. |
+| `GraphRequestFailed` | A read failed or a write was refused. Inspect `$_.Exception.Data['StatusCode']` and `$_.Exception.Data['Method']`. A status of zero means there was no HTTP status. |
+| `GraphResponseInvalid` | A read returned malformed or incomplete data. |
+| `GraphAuthenticationFailed` | The session was missing or unusable, or sign-in or token renewal failed. |
+
+After an uncertain write, read the resource and compare its complete state with what you requested. Allow for delayed visibility. Retry only if you can establish that the write was not applied. Stop for reconciliation when you cannot tell. A 404 during pagination or a related group lookup does not establish that the app is missing. Bulk operations can complete some changes before stopping.
+
+### Capturing a created app ID
+
+Supply `-CreatedAppId` with a writable reference to an untyped or string variable to capture the ID immediately after Graph creates the app. The reference is cleared on entry. It remains available if a later category link, upload, commit or read fails. The reference alone does not indicate that the upload succeeded. Initialize the variable before every call in case parameter binding fails. If variable validation rejects the returned ID, retrieve it from `$_.Exception.Data['CreatedAppId']` in the catch block.
+
+```powershell
+# Use the same creation parameters as in the examples below.
+$createdId = $null
+try {
+    $app = Add-IntuneWin32App @appParameters -StrictGraph -CreatedAppId ([ref]$createdId)
+}
+catch {
+    if ($createdId) { Write-Warning -Message "Check app $createdId before retrying." }
+    throw
+}
+```
+
+Strict creation allows up to 120 checks per file-processing stage and verifies the final committed content version. A delayed read can therefore require reconciliation. A failure during an AzCopy transfer stops the strict call. Supplying only `-CreatedAppId` keeps default request handling, including legacy retries.
+
+### Targeting one assignment
+
+`-FilterID` on a group inclusion enables strict handling and requires an explicit `-FilterMode`. It sends the supplied ID directly. The caller must verify that the ID belongs to the intended filter and tenant. A strict `-FilterName` lookup also requires a mode and exactly one literal, case-insensitive name match. Choose either name or ID. Omitting both sends an unfiltered assignment. Legacy name lookups still support wildcard matching and can proceed without a filter after an unsuccessful lookup.
+
+```powershell
+$target = @{
+    ID         = $app.id
+    GroupID    = $groupId
+    Intent     = 'required'
+    FilterID   = $filterId
+    FilterMode = 'Include'
+}
+Add-IntuneWin32AppAssignmentGroup -Include @target -StrictGraph
+
+$assignments = @(Get-IntuneWin32AppAssignment -ID $app.id -StrictGraph)
+$matchesForRemoval = @($assignments | Where-Object {
+    $_.GroupID -eq $groupId -and $_.GroupMode -eq 'Include' -and $_.Intent -eq 'required'
+})
+if ($matchesForRemoval.Count -ne 1) { throw 'Expected one matching assignment.' }
+Remove-IntuneWin32AppAssignmentById -AppID $app.id -AssignmentID $matchesForRemoval[0].AssignmentID -WhatIf
+```
+
+Review the selected ID and settings before removing `-WhatIf`. `Remove-IntuneWin32AppAssignmentById` requires both IDs and always uses strict Graph handling. It can only target one assignment. Strict reads reject an inconsistent filter mode and ID before returning assignments or using them for changes.
+
+Strict duplicate detection compares group ID, inclusion or exclusion, and intent. A duplicate produces a warning without another POST. A response with a conflicting intent, target or filter raises `GraphWriteOutcomeUnknown`. Always verify the result by reading it back. Compare the filter and settings separately. Strict assignment adds can carry forward an existing deadline, including a past date. For UTC mode, pass a UTC date or an explicit offset. For device-local time, pass the intended clock fields as a DateTime with unspecified kind and set `-UseLocalTime $true`.
+
+### Removing multiple assignments
+
+**`Remove-IntuneWin32AppAssignment` is a bulk command.** Existing calls with only `-ID` or `-DisplayName` still request removal of every assignment on the app. The command now honors `-WhatIf` even for those calls.
+
+For an explicit bulk operation use `Remove-IntuneWin32AppAssignment -ID $app.id -AllAssignments -WhatIf` to preview the scope. `-AllAssignments` enables strict handling. Supplying `-StrictGraph` without `-AllAssignments` stops before the first request. `Remove-IntuneWin32AppAssignmentGroup` removes every assignment for a group, across intents.
+
+## Offline tests
+
+In a fresh PowerShell process with Pester 5.7.1 or a compatible newer version already available, run the following from the repository root. The tests import the local module and simulate HTTP, token validation and sleeps. They require no tenant or credentials.
+
+```powershell
+Invoke-Pester -Path ./Tests
+```
 
 ## Encoding recommendations
 When for instance UTF-8 encoding is required, ensure the file is encoded with UTF-8 with BOM, this should address some problems reported in the past where certain characters was not shown correctly in the MEM portal.

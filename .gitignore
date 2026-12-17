@@ -1,5 +1,7 @@
-# Test files and directories
-Tests/
+# Keep local test artifacts out of source control
+Tests/*
+!Tests/*.Tests.ps1
+!Tests/GraphTestHelpers.ps1
 
 # PowerShell Gallery publishing artifacts
 *.nupkg
