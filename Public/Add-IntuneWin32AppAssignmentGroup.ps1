@@ -33,16 +33,20 @@ function Add-IntuneWin32AppAssignmentGroup {
         to unrelated settings does not require moving an existing deadline.
 
     .PARAMETER UseLocalTime
-        Specify to use either UTC of device local time for the assignment, set to 'True' for device local time and 'False' for UTC.
+        Use device-local time when true, or UTC when false. In strict mode supply
+        AvailableTime or DeadlineTime with this option. Device-local dates must be
+        DateTime values with Kind Unspecified to preserve the intended clock time.
 
     .PARAMETER DeliveryOptimizationPriority
         Specify to download content in the background using default value of 'notConfigured', or set to download in foreground using 'foreground'.
 
     .PARAMETER AutoUpdateSupersededApps
-        Specify to automatically update superseded app using default value of 'notConfigured'.
+        Specify the automatic update behavior for superseded apps. In strict mode
+        the intent must be available and the app must supersede another app.
 
     .PARAMETER EnableRestartGracePeriod
-        Specify whether Restart Grace Period functionality for this assignment should be configured, additional parameter input using at least RestartGracePeriod and RestartCountDownDisplay is required.
+        Enable a restart grace period. In strict mode, enable this option before
+        supplying a grace period, countdown or snooze duration.
 
     .PARAMETER RestartGracePeriod
         Specify the device restart grace period in minutes.
@@ -76,7 +80,7 @@ function Add-IntuneWin32AppAssignmentGroup {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-20
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-09-20) Function created
@@ -87,6 +91,7 @@ function Add-IntuneWin32AppAssignmentGroup {
         1.0.5 - (2023-09-20) Updated with FilterName and FilterMode parameters
         1.0.6 - (2026-01-18) Added AutoUpdateSupersededApps parameter for automatic supersedence updates
         1.0.7 - (2026-12-16) Added FilterID and opt-in strict request and duplicate checks.
+        1.0.8 - (2026-12-17) Validate strict assignment settings and device-local times before writing.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -175,8 +180,11 @@ function Add-IntuneWin32AppAssignmentGroup {
         [switch]$StrictGraph
     )
     Begin {
-        if ($PSBoundParameters.ContainsKey('FilterID')) {
+        if ($StrictGraph -or $PSBoundParameters.ContainsKey('FilterID')) {
+            $ErrorActionPreference = 'Stop'
             $StrictGraph = $true
+        }
+        if ($PSBoundParameters.ContainsKey('FilterID')) {
             if ($PSBoundParameters.ContainsKey('FilterName')) {
                 throw 'Specify either FilterID or FilterName.'
             }
@@ -211,6 +219,10 @@ function Add-IntuneWin32AppAssignmentGroup {
                 if ($StrictGraph) { throw 'AutoUpdateSupersededApps requires the available intent.' }
                 Write-Warning -Message "Validation failed for parameter input, AutoUpdateSupersededApps is only allowed with Intent equals available."; break
             }
+        }
+
+        if ($StrictGraph) {
+            Assert-GraphAssignmentParameters -Parameters $PSBoundParameters
         }
 
         # PowerShell binds offset timestamps as local DateTime values.
@@ -348,6 +360,13 @@ function Add-IntuneWin32AppAssignmentGroup {
                 }
                 "GroupExclude" {
                     $Win32AppAssignmentBody.Add("settings", $null)
+                }
+            }
+
+            if ($StrictGraph -and $PSBoundParameters.ContainsKey('AutoUpdateSupersededApps')) {
+                $count = $Win32App.supersededAppCount
+                if (($count -isnot [int] -and $count -isnot [long]) -or $count -le 0) {
+                    throw 'AutoUpdateSupersededApps requires an app that supersedes another app.'
                 }
             }
 

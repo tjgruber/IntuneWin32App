@@ -2,6 +2,7 @@
 Tests/*
 !Tests/*.Tests.ps1
 !Tests/GraphTestHelpers.ps1
+!Tests/Invoke-Tests.ps1
 
 # PowerShell Gallery publishing artifacts
 *.nupkg

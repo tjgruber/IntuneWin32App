@@ -18,7 +18,10 @@ function Start-GraphTest {
         }
         function script:Invoke-RestMethod {
             [CmdletBinding()]
-            param($Uri, $Method, $Headers, $Body, $ContentType, $MaximumRedirection, $MaximumRetryCount, [switch]$SkipHttpErrorCheck, [switch]$UseBasicParsing)
+            param(
+                $Uri, $Method, $Headers, $Body, $ContentType, $MaximumRedirection, $MaximumRetryCount,
+                $TimeoutSec, $OperationTimeoutSeconds, [switch]$SkipHttpErrorCheck, [switch]$UseBasicParsing
+            )
             $request = [pscustomobject]@{
                 Method  = [string]$Method
                 Uri     = [string]$Uri
@@ -26,6 +29,7 @@ function Start-GraphTest {
                 MaxRetries = $MaximumRetryCount
                 MaxRedirects = $MaximumRedirection
                 Body    = $Body
+                Options = @{} + $PSBoundParameters
             }
             $state = $script:GraphTest
             $state.Requests.Add($request)
@@ -33,6 +37,18 @@ function Start-GraphTest {
             $response = $state.Responses.Dequeue()
             if ($response -is [scriptblock]) { $response = & $response $request $state }
             if ($response -is [Exception]) { throw $response }
+            # Strict Graph requests need HTTP status even when the body is empty.
+            # Blob transfers and default calls keep their own response shapes.
+            if ($MyInvocation.InvocationName -eq 'Invoke-WebRequest' -and ([uri]$Uri).Host -eq 'graph.microsoft.com') {
+                if ($response.PSObject.TypeNames -contains 'GraphTest.HttpResponse') { return $response }
+                if ($null -eq $response -or ($response -is [string] -and $response.Length -eq 0)) {
+                    return [pscustomobject]@{ StatusCode = 204; Content = '' }
+                }
+                return [pscustomobject]@{
+                    StatusCode = 200
+                    Content    = ConvertTo-Json -InputObject $response -Depth 30 -Compress
+                }
+            }
             return $response
         }
         Set-Alias -Name Invoke-WebRequest -Value Invoke-RestMethod -Scope Script
@@ -76,10 +92,20 @@ function Stop-GraphTest {
     Remove-Module -ModuleInfo $Module
 }
 
+function New-GraphTestResponse {
+    param($Status, $Content = '', $Headers = @{})
+    return [pscustomobject]@{
+        PSTypeName = 'GraphTest.HttpResponse'
+        StatusCode = $Status
+        Content    = $Content
+        Headers    = $Headers
+    }
+}
+
 function New-GraphTestFailure {
     param([int]$Status, $Headers = @{})
     $exception = [System.Exception]::new("Simulated HTTP $Status")
-    $response = [pscustomobject]@{ StatusCode = [System.Net.HttpStatusCode]$Status; Headers = $Headers }
+    $response = [pscustomobject]@{ StatusCode = [Enum]::ToObject([System.Net.HttpStatusCode], $Status); Headers = $Headers }
     $response | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value {
         $json = '{"error":{"code":"Example","message":"Simulated failure"}}'
         return [System.IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($json))

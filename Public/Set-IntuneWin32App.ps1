@@ -75,6 +75,7 @@ function Set-IntuneWin32App {
     .PARAMETER StrictGraph
         Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
         Require a matching app and a unique result for each requested category.
+        Explicit false values clear CompanyPortalFeaturedApp and AllowAvailableUninstall.
 
     .EXAMPLE
         Set-IntuneWin32App -ID $appId -StrictGraph -Description $description -WhatIf
@@ -83,7 +84,7 @@ function Set-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-01-25
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2023-01-25) Function created
@@ -92,6 +93,7 @@ function Set-IntuneWin32App {
         1.0.3 - (2026-01-01) Added DetectionRule parameter with comprehensive validation (PR #197)
         1.0.4 - (2026-01-01) Added CategoryName, Icon, Install/Uninstall commands, RestartBehavior, MaximumInstallationTimeInMinutes, RequirementRule, AdditionalRequirementRule, and ReturnCode parameters with validation (PR #202)
         1.0.5 - (2026-12-16) Stop on inconclusive lookups and ambiguous updates in strict mode.
+        1.0.6 - (2026-12-17) Honor explicit false settings and stop strict authentication failures.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -196,6 +198,8 @@ function Set-IntuneWin32App {
         [switch]$StrictGraph
     )
     Begin {
+        if ($StrictGraph) { $ErrorActionPreference = 'Stop' }
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
@@ -244,10 +248,10 @@ function Set-IntuneWin32App {
             if ($PSBoundParameters["PrivacyURL"]) {
                 $Win32AppBody.Add("privacyInformationUrl", $PrivacyURL)
             }
-            if ($PSBoundParameters["CompanyPortalFeaturedApp"]) {
+            if ($PSBoundParameters["CompanyPortalFeaturedApp"] -or ($StrictGraph -and $PSBoundParameters.ContainsKey('CompanyPortalFeaturedApp'))) {
                 $Win32AppBody.Add("isFeatured", $CompanyPortalFeaturedApp)
             }
-            if ($PSBoundParameters["AllowAvailableUninstall"]) {
+            if ($PSBoundParameters["AllowAvailableUninstall"] -or ($StrictGraph -and $PSBoundParameters.ContainsKey('AllowAvailableUninstall'))) {
                 $Win32AppBody.Add("allowAvailableUninstall", $AllowAvailableUninstall)
             }
             if ($PSBoundParameters["CategoryName"]) {

@@ -15,6 +15,12 @@ function Invoke-AzureCopyUtility {
     .PARAMETER Resource
         Specify the Storage Account files Uri for renewal if process takes a long time.
 
+    .PARAMETER WindowStyle
+        Select Hidden or NoNewWindow for the transfer.
+
+    .PARAMETER AzCopyPath
+        Use the executable resolved before strict creation.
+
     .PARAMETER StrictGraph
         Stop on failed or incomplete Graph requests and prevent automatic retries of ambiguous writes.
 
@@ -22,12 +28,13 @@ function Invoke-AzureCopyUtility {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2022-10-02
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2022-10-02) Function created
         1.0.1 - (2023-01-20) Added parameter switch to support scenario explained in issue #64
         1.0.2 - (2026-12-16) Preserve strict Graph errors during transfer.
+        1.0.3 - (2026-12-17) Retain the process handle and stop an unfinished strict transfer on failure.
     #>
 
     param(
@@ -49,9 +56,60 @@ function Invoke-AzureCopyUtility {
         [string]$WindowStyle,
 
         [Parameter()]
+        [string]$AzCopyPath,
+
+        [Parameter()]
         [switch]$StrictGraph
     )
     Process {
+        if ($StrictGraph) {
+            $ErrorActionPreference = 'Stop'
+            if (-not $AzCopyPath) { throw 'A resolved AzCopy executable is required.' }
+            $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = $AzCopyPath
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $WindowStyle -eq 'Hidden'
+            if ($startInfo.PSObject.Properties['ArgumentList']) {
+                foreach ($argument in 'cp', $FilePath, $StorageUri, '--output-type', 'json') {
+                    $startInfo.ArgumentList.Add($argument)
+                }
+            }
+            else {
+                # Windows PowerShell runs on .NET Framework, without ArgumentList.
+                if ($FilePath.Contains('"') -or $StorageUri.Contains('"')) { throw 'Invalid AzCopy argument.' }
+                $startInfo.Arguments = 'cp "{0}" "{1}" --output-type json' -f $FilePath, $StorageUri
+            }
+
+            $transfer = Start-AzCopyProcess -StartInfo $startInfo
+            if ($null -eq $transfer) { throw 'AzCopy did not start.' }
+            try {
+                # Keep waits short so cancellation can reach the cleanup block.
+                $elapsed = 0
+                while (-not $transfer.WaitForExit(10000)) {
+                    $elapsed += 10
+                    if ($elapsed -ge 450 -and -not $transfer.HasExited) {
+                        $null = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -StrictGraph
+                        $elapsed = 0
+                    }
+                }
+                $exitCode = $transfer.ExitCode
+                if ($null -eq $exitCode) { throw 'AzCopy did not report an exit code.' }
+                if ($exitCode -ne 0) { throw "AzCopy exited with code $exitCode." }
+            }
+            finally {
+                try {
+                    if (-not $transfer.HasExited) {
+                        $transfer.Kill()
+                        if (-not $transfer.WaitForExit(10000)) { throw 'AzCopy did not stop.' }
+                    }
+                }
+                catch { Write-Warning -Message 'Could not confirm that AzCopy stopped.' -WarningAction Continue }
+                try { $transfer.Dispose() }
+                catch { Write-Warning -Message 'Could not dispose of the AzCopy process handle.' -WarningAction Continue }
+            }
+            return
+        }
+
         # Download URL for AzCopy.exe
         $DownloadURL = "https://aka.ms/downloadazcopy-v10-windows"
 
@@ -99,9 +157,6 @@ function Invoke-AzureCopyUtility {
                     # Wait for 10 seconds until next loop conditional statement check occurs
                     Start-Sleep -Seconds 10
 
-                    # Do not renew a completed upload if the timer expired during the wait.
-                    if ($StrictGraph -and $TransferOperation.HasExited) { break }
-
                     # Ensure the SAS Uri is renewed
                     if ($SASRenewalTimer.ElapsedMilliseconds -ge 450000) {
                         Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
@@ -110,12 +165,8 @@ function Invoke-AzureCopyUtility {
                     }
                 }
                 until ($TransferOperation.HasExited -eq $true)
-                if ($StrictGraph -and $TransferOperation.ExitCode -ne 0) {
-                    throw "AzCopy exited with code $($TransferOperation.ExitCode)."
-                }
             }
             catch [System.Exception] {
-                if ($StrictGraph) { throw }
                 throw "$($MyInvocation.MyCommand): AzCopy.exe file transfer failed. Error message: $($_.Exception.Message)"
             }
             finally {
@@ -128,6 +179,6 @@ function Invoke-AzureCopyUtility {
     }
     End {
         # Stop timer
-        $SASRenewalTimer.Stop()
+        if (-not $StrictGraph) { $SASRenewalTimer.Stop() }
     }
 }

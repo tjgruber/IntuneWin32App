@@ -11,11 +11,7 @@ Describe 'Add-IntuneWin32App create and upload' {
     BeforeAll {
         # Exercise both archive readers and the native upload with a single synthetic block.
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = Join-Path -Path $TestDrive -ChildPath 'Sample.intunewin'
-        $zip = [System.IO.Compression.ZipFile]::Open($archive, 'Create')
-        try {
-            $entries = @{
-                'IntuneWinPackage/Metadata/Detection.xml' = @'
+        $sampleMetadata = @'
 <ApplicationInfo>
   <FileName>Payload.intunewin</FileName>
   <SetupFile>Setup.exe</SetupFile>
@@ -30,15 +26,50 @@ Describe 'Add-IntuneWin32App create and upload' {
   </EncryptionInfo>
 </ApplicationInfo>
 '@
-                'IntuneWinPackage/Contents/Payload.intunewin' = 'payload'
+        $writeTestPackage = {
+            param($Path, $Metadata, $Payload = 'payload', $PayloadCount = 1, $MetadataCount = 1)
+            $zip = [System.IO.Compression.ZipFile]::Open($Path, 'Create')
+            try {
+                $entries = @(
+                    @{ Name = 'IntuneWinPackage/Metadata/Detection.xml'; Content = $Metadata; Copies = $MetadataCount }
+                    @{ Name = 'IntuneWinPackage/Contents/Payload.intunewin'; Content = $Payload; Copies = $PayloadCount }
+                )
+                foreach ($entry in $entries) {
+                    for ($i = 0; $i -lt $entry.Copies; $i++) {
+                        $writer = [System.IO.StreamWriter]::new($zip.CreateEntry($entry.Name).Open())
+                        try { $writer.Write($entry.Content) }
+                        finally { $writer.Dispose() }
+                    }
+                }
             }
-            foreach ($entry in $entries.GetEnumerator()) {
-                $writer = [System.IO.StreamWriter]::new($zip.CreateEntry($entry.Key).Open())
-                try { $writer.Write($entry.Value) }
-                finally { $writer.Dispose() }
+            finally { $zip.Dispose() }
+        }
+        $archive = Join-Path -Path $TestDrive -ChildPath 'Sample.intunewin'
+        & $writeTestPackage -Path $archive -Metadata $sampleMetadata
+        $large = Join-Path -Path $TestDrive -ChildPath 'Large.intunewin'
+        & $writeTestPackage -Path $large -Metadata $sampleMetadata.Replace('>7<', '>104857600<')
+
+        & $module {
+            function script:Start-DownloadFile { throw 'Unexpected download.' }
+            function script:Start-Process { throw 'Unexpected external process.' }
+            function script:Get-Command {
+                [CmdletBinding()]
+                param($Name, $CommandType)
+                if ($Name -eq 'azcopy') {
+                    $script:GraphTest.AzCopyLookups++
+                    if ($script:GraphTest.AzCopyPath) {
+                        return [pscustomobject]@{ Path = $script:GraphTest.AzCopyPath }
+                    }
+                    return
+                }
+                Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
+            }
+            function script:Start-AzCopyProcess {
+                param($StartInfo)
+                $script:GraphTest.StartInfo = $StartInfo
+                return $script:GraphTest.Process
             }
         }
-        finally { $zip.Dispose() }
     }
 
     BeforeEach {
@@ -55,7 +86,7 @@ Describe 'Add-IntuneWin32App create and upload' {
             InstallCommandLine   = 'Setup.exe'
             UninstallCommandLine = 'Setup.exe /uninstall'
         }
-        $app = [pscustomobject]@{ id = 'a79a8234-ca07-4678-9aff-dcbd8f7a5c5f'; '@odata.type' = '#microsoft.graph.win32LobApp' }
+        $app = [pscustomobject]@{ id = '11111111-1111-4111-8111-111111111111'; '@odata.type' = '#microsoft.graph.win32LobApp' }
         $steps = @(
             $app
             [pscustomobject]@{ id = '1' }
@@ -68,6 +99,53 @@ Describe 'Add-IntuneWin32App create and upload' {
             $null
             [pscustomobject]@{ id = $app.id; committedContentVersion = '1' }
         )
+    }
+
+    It 'resolves a bare filename against the current PowerShell location before creating an app' {
+        foreach ($step in $steps) { $graph.Responses.Enqueue($step) }
+        $params.FilePath = 'Sample.intunewin'
+        Push-Location -LiteralPath $TestDrive
+        try {
+            $result = Add-IntuneWin32App @params -StrictGraph
+            $result.id | Should -Be $app.id
+        }
+        finally { Pop-Location }
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter 'Expand_*').Count | Should -Be 0
+    }
+
+    It 'uploads from a literal path containing wildcard characters' {
+        $directory = [IO.Directory]::CreateDirectory((Join-Path -Path $TestDrive -ChildPath 'Input [1]'))
+        $params.FilePath = Join-Path -Path $directory.FullName -ChildPath 'Sample [1].intunewin'
+        & $writeTestPackage -Path $params.FilePath -Metadata $sampleMetadata
+        foreach ($step in $steps) { $graph.Responses.Enqueue($step) }
+        $result = Add-IntuneWin32App @params -StrictGraph
+        $result.id | Should -Be $app.id
+        ($graph.Requests[2].Body | ConvertFrom-Json).sizeEncrypted | Should -Be 7
+        ($graph.Requests[4].Body).Length | Should -Be 7
+        @(Get-ChildItem -LiteralPath $directory.FullName -Filter 'Expand_*').Count | Should -Be 0
+    }
+
+    It 'rejects <Fault> before sending any request and leaves no extracted files' -ForEach @(
+        @{ Fault = 'missing payload'; Options = @{ PayloadCount = 0 } }
+        @{ Fault = 'repeated payload'; Options = @{ PayloadCount = 2 } }
+        @{ Fault = 'empty payload'; Options = @{ Payload = '' } }
+        @{ Fault = 'missing metadata'; Options = @{ MetadataCount = 0 } }
+        @{ Fault = 'repeated metadata'; Options = @{ MetadataCount = 2 } }
+        @{ Fault = 'invalid XML'; Options = @{}; Replace = '<ApplicationInfo>'; With = '<broken>' }
+        @{ Fault = 'invalid size'; Options = @{}; Replace = '>7<'; With = '>invalid<' }
+        @{ Fault = 'missing encryption data'; Options = @{}; Replace = '<Mac>sample</Mac>'; With = '' }
+        @{ Fault = 'unsafe payload path'; Options = @{}; Replace = 'Payload.intunewin'; With = '../Payload.intunewin' }
+    ) {
+        $params.FilePath = Join-Path -Path $TestDrive -ChildPath "$Fault.intunewin"
+        $metadata = if ($Replace) { $sampleMetadata.Replace($Replace, $With) } else { $sampleMetadata }
+        & $writeTestPackage -Path $params.FilePath -Metadata $metadata @Options
+        { Add-IntuneWin32App @params -StrictGraph -CreatedAppId $created } | Should -Throw
+        $created.Value | Should -BeNullOrEmpty
+        $graph.Requests.Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter 'Expand_*').Count | Should -Be 0
+        # A failed extraction must also release its archive handle.
+        $handle = [IO.File]::Open($params.FilePath, 'Open', 'ReadWrite', 'None')
+        $handle.Dispose()
     }
 
     It 'emits only the completed app, retaining the early ID even without verbose output' {
@@ -158,7 +236,7 @@ Describe 'Add-IntuneWin32App create and upload' {
         @{ Problem = 'commit timeout'; Index = 7; BadResponse = @{ id = 'file'; uploadState = 'commitFileTimedOut' } }
         @{ Problem = 'unexpected commit state'; Index = 7; BadResponse = @{ id = 'file'; uploadState = 'other' } }
         @{ Problem = 'another file'; Index = 7; BadResponse = @{ id = 'different'; uploadState = 'commitFileSuccess' } }
-        @{ Problem = 'stale app content'; Index = 9; BadResponse = @{ id = 'a79a8234-ca07-4678-9aff-dcbd8f7a5c5f'; committedContentVersion = '0' } }
+        @{ Problem = 'stale app content'; Index = 9; BadResponse = @{ id = '11111111-1111-4111-8111-111111111111'; committedContentVersion = '0' } }
         @{ Problem = 'another app'; Index = 9; BadResponse = @{ id = 'different'; committedContentVersion = '1' } }
     ) {
         $steps[$Index] = [pscustomobject]$BadResponse
@@ -205,6 +283,18 @@ Describe 'Add-IntuneWin32App create and upload' {
         catch { $caught = $_ }
         $caught.Exception.Data['CreatedAppId'] | Should -Be $app.id
         $graph.Requests.Count | Should -Be 1
+    }
+
+    It 'reports the ID on strict post-create errors even when a property expression produces a temporary reference' {
+        $holder = @{ id = $null }
+        $graph.Responses.Enqueue($app)
+        $graph.Responses.Enqueue((New-GraphTestFailure -Status 403))
+        $caught = $null
+        try { Add-IntuneWin32App @params -StrictGraph -CreatedAppId ([ref]$holder.id) }
+        catch { $caught = $_ }
+        $caught.FullyQualifiedErrorId | Should -Match '^GraphRequestFailed'
+        $caught.Exception.Data['CreatedAppId'] | Should -Be $app.id
+        $graph.Requests.Count | Should -Be 2
     }
 
     It 'stops before creation if the token check fails' {
@@ -311,5 +401,103 @@ Describe 'Add-IntuneWin32App create and upload' {
             Should -Throw -ErrorId 'GraphWriteOutcomeUnknown*'
         $graph.Requests.Count | Should -Be 1
         $graph.Requests[0].Uri | Should -Match 'beta/deviceAppManagement/mobileApps/example/files/file/renewUpload$'
+    }
+
+    Context 'Strict AzCopy transfers' {
+        BeforeEach {
+            $params.FilePath = $large
+            $params.UseAzCopy = $true
+            $graph.AzCopyPath = Join-Path -Path $TestDrive -ChildPath 'fake azcopy'
+            $graph.AzCopyLookups = 0
+            $process = [pscustomobject]@{
+                HasExited = $true
+                ExitCode = 0
+                Waits = 0
+                Killed = $false
+                Disposed = $false
+            }
+            $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+                param($Milliseconds)
+                $this.Waits++
+                if ($Milliseconds -le 0 -or $this.Waits -gt 100) { throw 'Unexpected polling loop.' }
+                return $this.HasExited
+            }
+            $process | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+                $this.Killed = $true
+                $this.HasExited = $true
+            }
+            $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+            $graph.Process = $process
+        }
+
+        It 'checks executable availability before creating the app' {
+            $graph.AzCopyPath = $null
+            { Add-IntuneWin32App @params -StrictGraph -CreatedAppId $created } | Should -Throw -ExpectedMessage '*AzCopy*'
+            $graph.AzCopyLookups | Should -Be 1
+            $graph.Requests.Count | Should -Be 0
+            $created.Value | Should -BeNullOrEmpty
+            $graph.StartInfo | Should -BeNullOrEmpty
+            @(Get-ChildItem -LiteralPath $TestDrive -Filter 'Expand_*').Count | Should -Be 0
+        }
+
+        It 'uses native upload for small packages without needing AzCopy' {
+            $params.FilePath = $archive
+            $graph.AzCopyPath = $null
+            foreach ($step in $steps) { $graph.Responses.Enqueue($step) }
+            $result = Add-IntuneWin32App @params -StrictGraph
+            $result.id | Should -Be $app.id
+            $graph.AzCopyLookups | Should -Be 0
+            $graph.StartInfo | Should -BeNullOrEmpty
+        }
+
+        It 'checks the original process even if it has already exited' {
+            foreach ($step in $steps[0, 1, 2, 3, 6, 7, 8, 9]) { $graph.Responses.Enqueue($step) }
+            $result = Add-IntuneWin32App @params -StrictGraph -AzCopyWindowStyle Hidden
+            $result.id | Should -Be $app.id
+            $graph.AzCopyLookups | Should -Be 1
+            $graph.StartInfo.FileName | Should -Be $graph.AzCopyPath
+            $graph.StartInfo.UseShellExecute | Should -BeFalse
+            $graph.StartInfo.CreateNoWindow | Should -BeTrue
+            $process.Waits | Should -Be 1
+            $process.Killed | Should -BeFalse
+            $process.Disposed | Should -BeTrue
+            ($graph.Requests.Method -join ',') | Should -Be 'POST,POST,POST,GET,POST,GET,PATCH,GET'
+        }
+
+        It 'refuses to commit after <Problem> without falling back to another upload' -ForEach @(
+            @{ Problem = 'a nonzero exit'; Code = 7 }
+            @{ Problem = 'an unknown exit'; Code = $null }
+        ) {
+            $process.ExitCode = $Code
+            foreach ($step in $steps[0..3]) { $graph.Responses.Enqueue($step) }
+            { Add-IntuneWin32App @params -StrictGraph -CreatedAppId $created } | Should -Throw -ExpectedMessage '*AzCopy*'
+            $created.Value | Should -Be $app.id
+            $process.Disposed | Should -BeTrue
+            $process.Killed | Should -BeFalse
+            $graph.Requests.Count | Should -Be 4
+        }
+
+        It 'preserves a failed renewal when stopping an unfinished transfer <Outcome>' -ForEach @(
+            @{ Outcome = 'succeeds'; FailCleanup = $false }
+            @{ Outcome = 'also fails'; FailCleanup = $true }
+        ) {
+            $process.HasExited = $false
+            if ($FailCleanup) {
+                $process | Add-Member -MemberType ScriptMethod -Name Kill -Force -Value {
+                    $this.Killed = $true
+                    throw 'Simulated process failure.'
+                }
+            }
+            foreach ($step in $steps[0..3]) { $graph.Responses.Enqueue($step) }
+            $graph.Responses.Enqueue((New-GraphTestFailure -Status 504))
+            { Add-IntuneWin32App @params -StrictGraph -CreatedAppId $created 3>$null } |
+                Should -Throw -ErrorId 'GraphWriteOutcomeUnknown*'
+            $created.Value | Should -Be $app.id
+            $process.Killed | Should -BeTrue
+            $process.Disposed | Should -BeTrue
+            $graph.Requests.Count | Should -Be 5
+            $graph.Requests[4].Uri | Should -Match '/renewUpload$'
+            @(Get-ChildItem -LiteralPath $TestDrive -Filter 'Expand_*').Count | Should -Be 0
+        }
     }
 }

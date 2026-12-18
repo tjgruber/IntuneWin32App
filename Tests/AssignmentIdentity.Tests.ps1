@@ -168,6 +168,21 @@ Describe 'Read and remove assignments' {
         $graph.Requests.Count | Should -Be 3
     }
 
+    It 'returns auto-update settings in strict reads by <Scope>' -ForEach @(
+        @{ Scope = 'app'; Options = @{ ID = 'app' } }
+        @{ Scope = 'group'; Options = @{ GroupName = 'Example'; Intent = 'available' } }
+    ) {
+        $available.target.'@odata.type' = '#microsoft.graph.groupAssignmentTarget'
+        $settings = @{ autoUpdateSettings = @{ autoUpdateSupersededAppsState = 'enabled' } }
+        $available | Add-Member -NotePropertyName settings -NotePropertyValue $settings
+        if ($Scope -eq 'app') { $graph.Responses.Enqueue($app) }
+        else { $graph.Responses.Enqueue([pscustomobject]@{ value = @($app) }) }
+        $graph.Responses.Enqueue([pscustomobject]@{ value = @($available) })
+        $graph.Responses.Enqueue($group)
+        $result = Get-IntuneWin32AppAssignment @Options -StrictGraph
+        $result.AutoUpdateSettings.autoUpdateSupersededAppsState | Should -Be 'enabled'
+    }
+
     It 'rejects <Case> on a strict read before resolving names' -ForEach @(
         @{ Case = 'missing filter ID'; Mode = 'include'; Filter = $null }
         @{ Case = 'blank filter ID'; Mode = 'exclude'; Filter = ' ' }

@@ -22,16 +22,20 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         Specify a date time object for the deadline of the assignment.
 
     .PARAMETER UseLocalTime
-        Specify to use either UTC of device local time for the assignment, set to 'True' for device local time and 'False' for UTC.
+        Use device-local time when true, or UTC when false. In strict mode supply
+        AvailableTime or DeadlineTime with this option. Device-local dates must be
+        DateTime values with Kind Unspecified to preserve the intended clock time.
 
     .PARAMETER DeliveryOptimizationPriority
         Specify to download content in the background using default value of 'notConfigured', or set to download in foreground using 'foreground'.
 
     .PARAMETER AutoUpdateSupersededApps
-        Specify to automatically update superseded app using default value of 'notConfigured'.
+        Specify the automatic update behavior for superseded apps. In strict mode
+        the intent must be available and the app must supersede another app.
 
     .PARAMETER EnableRestartGracePeriod
-        Specify whether Restart Grace Period functionality for this assignment should be configured, additional parameter input using at least RestartGracePeriod and RestartCountDownDisplay is required.
+        Enable a restart grace period. In strict mode, enable this option before
+        supplying a grace period, countdown or snooze duration.
 
     .PARAMETER RestartGracePeriod
         Specify the device restart grace period in minutes.
@@ -59,7 +63,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-20
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-09-20) Function created
@@ -68,6 +72,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         1.0.3 - (2023-09-04) Updated with Test-AccessToken function
         1.0.4 - (2026-01-18) Added AutoUpdateSupersededApps parameter for automatic supersedence updates
         1.0.5 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
+        1.0.6 - (2026-12-17) Validate strict assignment settings and device-local times before writing.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -139,6 +144,8 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         [switch]$StrictGraph
     )
     Begin {
+        if ($StrictGraph) { $ErrorActionPreference = 'Stop' }
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
@@ -158,6 +165,10 @@ function Add-IntuneWin32AppAssignmentAllUsers {
                 if ($StrictGraph) { throw 'AutoUpdateSupersededApps requires the available intent.' }
                 Write-Warning -Message "Validation failed for parameter input, AutoUpdateSupersededApps is only allowed with Intent equals available."; break
             }
+        }
+
+        if ($StrictGraph) {
+            Assert-GraphAssignmentParameters -Parameters $PSBoundParameters
         }
 
         # PowerShell binds offset timestamps as local DateTime values.
@@ -263,6 +274,13 @@ function Add-IntuneWin32AppAssignmentAllUsers {
                 "installTimeSettings" = $null
             }
             $Win32AppAssignmentBody.Add("settings", $SettingsTable)
+
+            if ($StrictGraph -and $PSBoundParameters.ContainsKey('AutoUpdateSupersededApps')) {
+                $count = $Win32App.supersededAppCount
+                if (($count -isnot [int] -and $count -isnot [long]) -or $count -le 0) {
+                    throw 'AutoUpdateSupersededApps requires an app that supersedes another app.'
+                }
+            }
 
             # Amend autoUpdateSettings property if Intent equals available and the app supersedes another app
             if (($Intent -eq "available") -and ($Win32App.supersededAppCount -gt 0)) {

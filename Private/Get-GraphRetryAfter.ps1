@@ -3,7 +3,11 @@ function Get-GraphRetryAfter {
     # HttpResponseHeaders, whose RetryAfter is a typed date or delta.
     [CmdletBinding()]
     [OutputType([int])]
-    param($Headers)
+    param(
+        $Headers,
+
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
 
     if ($null -eq $Headers) { return }
     if ($Headers -is [System.Collections.IDictionary] -or $Headers -is [System.Net.WebHeaderCollection]) {
@@ -24,9 +28,9 @@ function Get-GraphRetryAfter {
         $culture = [Globalization.CultureInfo]::InvariantCulture
         $styles = [Globalization.DateTimeStyles]::AssumeUniversal
         if (-not [DateTimeOffset]::TryParseExact($text, 'r', $culture, $styles, [ref]$date)) { return }
-        $delay = [Math]::Max(1.0, [Math]::Ceiling(($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+        $delay = [Math]::Max(1.0, [Math]::Ceiling(($date - $Now).TotalSeconds))
     }
 
-    # Start-Sleep must also be able to represent the delay in milliseconds.
-    if ($delay -le ([int]::MaxValue / 1000)) { return [int]$delay }
+    # Decline a long wait. Shortening it would retry before the service allows it.
+    if ($delay -le 120) { return [int]$delay }
 }

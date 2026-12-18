@@ -50,7 +50,7 @@ function Invoke-MSGraphOperation {
         Author:      Nickolaj Andersen & Jan Ketil Skanke
         Contact:     @JankeSkanke @NickolajA
         Created:     2020-10-11
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-10-11) Function created
@@ -64,6 +64,7 @@ function Invoke-MSGraphOperation {
                              Supports up to 10 retry attempts with intelligent delay calculation based on Graph API throttling responses.
         1.0.7 - (2026-01-18) Fixed Issue #208: Ensured offline_access scope is included in automatic token refresh to maintain refresh token continuity
         1.0.8 - (2026-12-16) Add opt-in strict authentication, retry classification and complete paging.
+        1.0.9 - (2026-12-17) Check strict HTTP status and limit retries and paging across an operation.
     #>
 
     param(
@@ -212,13 +213,6 @@ function Invoke-MSGraphOperation {
             $RequestParams.ContentType = $ContentType
         }
         if ($StrictGraph) {
-            # The module owns retries. A redirect or inherited web cmdlet defaults
-            # must not silently send the same write or treat HTTP errors as success.
-            $RequestParams.MaximumRedirection = 0
-            if ($PSVersionTable.PSVersion.Major -ge 7) {
-                $RequestParams.MaximumRetryCount = 0
-                $RequestParams.SkipHttpErrorCheck = $false
-            }
             $responseParams = @{
                 Request     = $RequestParams
                 MaxAttempts = $MaxRetryAttempts

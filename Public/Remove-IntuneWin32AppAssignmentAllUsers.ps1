@@ -25,11 +25,12 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2025-12-07
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2025-12-07) Function created
         1.0.1 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
+        1.0.2 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -46,6 +47,8 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
         [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
@@ -54,9 +57,6 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
         if ($StrictGraph -and ($PSCmdlet.ParameterSetName -ne 'ID' -or -not (Test-GraphResourceId -Id $ID))) {
             throw 'Strict removal requires one valid app ID.'
         }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         switch ($PSCmdlet.ParameterSetName) {

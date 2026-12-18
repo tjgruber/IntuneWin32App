@@ -27,7 +27,7 @@ function Get-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -37,6 +37,7 @@ function Get-IntuneWin32App {
         1.0.4 - (2023-09-02) Updated to use new Invoke-MSGraphOperation function instead of Invoke-IntuneGraphRequest (fixes issue #78)
         1.0.5 - (2023-09-04) Updated with Test-AccessToken function
         1.0.6 - (2026-12-16) Require complete, matching Graph responses in strict mode.
+        1.0.7 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = "Default")]
@@ -53,13 +54,12 @@ function Get-IntuneWin32App {
         [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         switch ($PSCmdlet.ParameterSetName) {

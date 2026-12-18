@@ -16,7 +16,7 @@ function Invoke-AzureStorageBlobUpload {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -27,6 +27,7 @@ function Invoke-AzureStorageBlobUpload {
         1.0.6 - (2024-11-15) Refactor date handling for token to fix locale-specific parsing issues (@tjgruber)
         1.0.7 - (2026-02-04) Fixed invariant culture parsing issue in DateTimeOffset conversion (@tjgruber)
         1.0.8 - (2026-12-16) Propagate strict Graph renewal errors and keep storage responses off the strict output stream.
+        1.0.9 - (2026-12-17) Read the upload size by literal file path.
     #>
 
     param(
@@ -55,7 +56,7 @@ function Invoke-AzureStorageBlobUpload {
     $SASRenewalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
     # Find the file size and open the file
-    $FileSize = (Get-Item -Path $FilePath).Length
+    $FileSize = (Get-Item -LiteralPath $FilePath).Length
     $ChunkCount = [System.Math]::Ceiling($FileSize / $ChunkSizeInBytes)
     $BinaryReader = New-Object -TypeName System.IO.BinaryReader([System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite))
     try {

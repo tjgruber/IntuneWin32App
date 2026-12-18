@@ -12,6 +12,10 @@ function Get-GraphErrorRecord {
 
         [int]$StatusCode,
 
+        [string]$Operation,
+
+        [int]$Page,
+
         [string]$Detail
     )
 
@@ -37,5 +41,7 @@ function Get-GraphErrorRecord {
     $exception = [System.InvalidOperationException]::new($message)
     $exception.Data['StatusCode'] = $StatusCode
     $exception.Data['Method'] = $Method
+    if ($Operation) { $exception.Data['Operation'] = $Operation }
+    if ($Page) { $exception.Data['Page'] = $Page }
     return [System.Management.Automation.ErrorRecord]::new($exception, $ErrorId, $category, $null)
 }

@@ -8,7 +8,10 @@
 - Strict assignment reads expose `AppID` and `AssignmentID`. Use `Remove-IntuneWin32AppAssignmentById -AppID $appId -AssignmentID $assignmentId` for exact removal.
 - Explicit bulk removal uses `Remove-IntuneWin32AppAssignment -ID $appId -AllAssignments`. Strict calls require that switch. The legacy bulk command keeps its scope. App and assignment commands that support strict Graph handling now honor `-WhatIf` and `-Confirm`.
 - Strict assignment reads and pre-write checks reject inconsistent filter modes and IDs.
-- Added offline tests covering both default and strict handling.
+- Strict validation stops before requests even when the caller suppresses errors. Graph writes require a 2xx response. Retry delays, operation time and pagination are bounded. Request errors include the resource type and page.
+- Strict creation verifies the local package and selected upload method before creating the app. Large strict uploads with `-UseAzCopy` require AzCopy on PATH.
+- Strict assignment reads also expose auto-update settings. Strict writes validate settings and device-local times. Strict app updates honor explicit false values.
+- Added offline tests covering both default and strict handling and a runner that requires every test to pass.
 
 ## 1.5.0
 

@@ -26,11 +26,12 @@ function Remove-IntuneWin32AppAssignmentGroup {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-09-20
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2023-09-20) Function created
         1.0.1 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
+        1.0.2 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -52,6 +53,8 @@ function Remove-IntuneWin32AppAssignmentGroup {
         [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
@@ -62,9 +65,6 @@ function Remove-IntuneWin32AppAssignmentGroup {
         }
 
         if ($StrictGraph -and -not (Test-GraphResourceId -Id $GroupID)) { throw 'Specify one valid group ID.' }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         switch ($PSCmdlet.ParameterSetName) {

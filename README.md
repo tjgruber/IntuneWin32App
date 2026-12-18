@@ -115,7 +115,7 @@ Use `-StrictGraph` on each supported call that needs terminating errors and comp
 | Commands | Behavior with `-StrictGraph` |
 | --- | --- |
 | `Connect-MSIntuneGraph` | Authentication failures after parameter binding clear sign-in state and throw. An explicit refresh requires the same tenant and client and does not fall back to interactive sign-in. |
-| `Get-IntuneWin32App`, `Get-IntuneWin32AppAssignment` | Buffer results through all pages and nested lookups. Reject malformed responses, mismatched IDs, incomplete counts and repeated pages. Assignment results include `AppID` and `AssignmentID`. Resolving group names also requires sufficient group read permissions. |
+| `Get-IntuneWin32App`, `Get-IntuneWin32AppAssignment` | Buffer results through all pages and nested lookups. Reject malformed responses, mismatched IDs, incomplete counts and repeated pages. Strict assignment results include `AppID`, `AssignmentID` and `AutoUpdateSettings`. Resolving group names also requires sufficient group read permissions. |
 | `Add-IntuneWin32App`, `Set-IntuneWin32App`, `Remove-IntuneWin32App` | Stop on failed Graph operations. Specify the app ID for removal. |
 | Assignment add and remove commands for groups, all users and all devices, plus `Remove-IntuneWin32AppAssignment` | Check target identity and intent before adding. Require a complete read for bulk removals. Specify the app ID for removal and add `-AllAssignments` for app-wide removal. |
 
@@ -125,7 +125,7 @@ The app and assignment commands listed here honor `-WhatIf` and `-Confirm` with 
 
 ### Handling failures
 
-Strict requests retry GET responses with HTTP 502, 503 or 504. Any method can retry HTTP 429 with a valid `Retry-After` delay or HTTP date. Each page has a limit of ten attempts including the initial request. A write with an uncertain outcome is never automatically repeated. The Graph policy is separate from Azure Storage block transfer retries.
+Strict Graph requests require an HTTP 2xx response and do not follow redirects. GET requests can retry HTTP 502, 503 and 504. Any method can retry HTTP 429 with a valid `Retry-After` delay or HTTP date. A wait over 120 seconds ends the call. Each request has a timeout of at most 120 seconds. A paged operation allows ten attempts per page, including the initial request, up to 1,000 pages and a shared 15-minute budget for requests and waits. A write with an uncertain outcome is never automatically repeated. The Graph policy is separate from Azure Storage block transfer retries.
 
 | Error ID | Meaning |
 | --- | --- |
@@ -134,11 +134,13 @@ Strict requests retry GET responses with HTTP 502, 503 or 504. Any method can re
 | `GraphResponseInvalid` | A read returned malformed or incomplete data. |
 | `GraphAuthenticationFailed` | The session was missing or unusable, or sign-in or token renewal failed. |
 
+For strict HTTP failures inspect `$_.Exception.Data['Operation']` and `$_.Exception.Data['Page']` alongside the method and status. These fields identify the resource type and one-based page without exposing URLs or tokens. For example, `Group` identifies a related group request and `Assignments` identifies the assignment collection.
+
 After an uncertain write, read the resource and compare its complete state with what you requested. Allow for delayed visibility. Retry only if you can establish that the write was not applied. Stop for reconciliation when you cannot tell. A 404 during pagination or a related group lookup does not establish that the app is missing. Bulk operations can complete some changes before stopping.
 
 ### Capturing a created app ID
 
-Supply `-CreatedAppId` with a writable reference to an untyped or string variable to capture the ID immediately after Graph creates the app. The reference is cleared on entry. It remains available if a later category link, upload, commit or read fails. The reference alone does not indicate that the upload succeeded. Initialize the variable before every call in case parameter binding fails. If variable validation rejects the returned ID, retrieve it from `$_.Exception.Data['CreatedAppId']` in the catch block.
+Supply `-CreatedAppId` with a writable reference to an untyped or string variable to capture the ID immediately after Graph creates the app. Use a plain variable. A reference to a property such as `([ref]$record.id)` can point to a temporary copy. Copy the variable into your record in a `finally` block if needed. The reference is cleared on entry. It remains available if a later category link, upload, commit or read fails. The reference alone does not indicate that the upload succeeded. Initialize the variable before every call in case parameter binding fails. If variable validation rejects the returned ID, retrieve it from `$_.Exception.Data['CreatedAppId']` in the catch block.
 
 ```powershell
 # Use the same creation parameters as in the examples below.
@@ -151,6 +153,8 @@ catch {
     throw
 }
 ```
+
+Strict creation checks the archive and extracts the payload before creating an app. With `-UseAzCopy` and content of at least 100 MB, install AzCopy on PATH first. Strict mode checks for the executable before creating the app. Smaller packages use native upload. Default mode retains its existing download and fallback behavior.
 
 Strict creation allows up to 120 checks per file-processing stage and verifies the final committed content version. A delayed read can therefore require reconciliation. A failure during an AzCopy transfer stops the strict call. Supplying only `-CreatedAppId` keeps default request handling, including legacy retries.
 
@@ -180,6 +184,8 @@ Review the selected ID and settings before removing `-WhatIf`. `Remove-IntuneWin
 
 Strict duplicate detection compares group ID, inclusion or exclusion, and intent. A duplicate produces a warning without another POST. A response with a conflicting intent, target or filter raises `GraphWriteOutcomeUnknown`. Always verify the result by reading it back. Compare the filter and settings separately. Strict assignment adds can carry forward an existing deadline, including a past date. For UTC mode, pass a UTC date or an explicit offset. For device-local time, pass the intended clock fields as a DateTime with unspecified kind and set `-UseLocalTime $true`.
 
+Strict adds reject restart details without an enabled grace period and local-time settings without an availability or deadline time. An explicit auto-update setting requires an available assignment on an app that supersedes another app. Strict updates honor explicitly supplied false values for featured status and available uninstall.
+
 ### Removing multiple assignments
 
 **`Remove-IntuneWin32AppAssignment` is a bulk command.** Existing calls with only `-ID` or `-DisplayName` still request removal of every assignment on the app. The command now honors `-WhatIf` even for those calls.
@@ -188,10 +194,10 @@ For an explicit bulk operation use `Remove-IntuneWin32AppAssignment -ID $app.id 
 
 ## Offline tests
 
-In a fresh PowerShell process with Pester 5.7.1 or a compatible newer version already available, run the following from the repository root. The tests import the local module and simulate HTTP, token validation and sleeps. They require no tenant or credentials.
+Run the following from the repository root in a fresh PowerShell process with Pester 5.7.1 installed. Use `-PesterVersion 6.3.0` to select that installed version. The runner rejects empty or incomplete results. The tests import the local module and simulate HTTP, token validation, process execution and sleeps. They require no tenant or credentials.
 
 ```powershell
-Invoke-Pester -Path ./Tests
+./Tests/Invoke-Tests.ps1
 ```
 
 ## Encoding recommendations

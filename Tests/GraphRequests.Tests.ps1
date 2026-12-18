@@ -5,12 +5,237 @@ BeforeAll {
 
 AfterAll { Stop-GraphTest -Module $module }
 
+Describe 'Strict HTTP responses and request limits' {
+    BeforeEach { $graph = Reset-GraphTest -Module $module }
+
+    It 'disables redirects and every available automatic retry for <Case>' -ForEach @(
+        @{ Case = 'basic web parameters'; Capabilities = @('TimeoutSec'); Extended = $false }
+        @{ Case = 'extended web parameters'; Capabilities = @('MaximumRetryCount', 'SkipHttpErrorCheck', 'OperationTimeoutSeconds'); Extended = $true }
+    ) {
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status 204))
+        & $module {
+            param($supported)
+            $options = @{
+                Request       = @{ Method = 'DELETE'; Uri = 'https://graph.microsoft.com/beta/items/item' }
+                MaxAttempts   = 1
+                Context       = @{ Method = 'DELETE'; Operation = 'Other'; Page = 1 }
+                Timer         = [Diagnostics.Stopwatch]::StartNew()
+                MaxSeconds    = 900
+                WebParameters = $supported
+            }
+            Invoke-StrictGraphRequest @options
+        } $Capabilities
+
+        $graph.Requests.Count | Should -Be 1
+        $options = $graph.Requests[0].Options
+        $options.MaximumRedirection | Should -Be 0
+        $options.TimeoutSec | Should -Be 120
+        $options.ContainsKey('MaximumRetryCount') | Should -Be $Extended
+        $options.ContainsKey('SkipHttpErrorCheck') | Should -Be $Extended
+        $options.ContainsKey('OperationTimeoutSeconds') | Should -Be $Extended
+        if ($Extended) {
+            $options.MaximumRetryCount | Should -Be 0
+            $options.SkipHttpErrorCheck | Should -BeFalse
+            $options.OperationTimeoutSeconds | Should -Be 120
+        }
+    }
+
+    It 'rejects a returned HTTP <Status> for <Verb> even with no response body' -ForEach @(
+        foreach ($verb in 'POST', 'PATCH', 'PUT', 'DELETE', 'GET') {
+            foreach ($status in 307, 308) { @{ Verb = $verb; Status = $status } }
+        }
+        @{ Verb = 'DELETE'; Status = 199 }
+        @{ Verb = 'DELETE'; Status = 300 }
+        @{ Verb = 'DELETE'; Status = 503 }
+        @{ Verb = 'DELETE'; Status = 'missing' }
+    ) {
+        $wireStatus = if ($Status -ne 'missing') { $Status }
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status $wireStatus))
+        $options = @{ Resource = 'deviceAppManagement/mobileApps/app'; StrictGraph = $true; $Verb = $true }
+        if ($Verb -notin 'GET', 'DELETE') { $options.Body = '{}' }
+        $caught = $null
+        try { & $module { param($arguments) Invoke-MSGraphOperation @arguments } $options }
+        catch { $caught = $_ }
+
+        $expected = if ($Verb -eq 'GET') { 'GraphRequestFailed' } else { 'GraphWriteOutcomeUnknown' }
+        $caught.FullyQualifiedErrorId | Should -Be $expected
+        $caught.Exception.Data['StatusCode'] | Should -Be ([int]$wireStatus)
+        $caught.Exception.Data['Method'] | Should -Be $Verb
+        $caught.Exception.Data['Operation'] | Should -Be 'App'
+        $caught.Exception.Data['Page'] | Should -Be 1
+        $graph.Requests.Count | Should -Be 1
+        $graph.Sleeps.Count | Should -Be 0
+    }
+
+    It 'reports no HTTP status when the first app request loses its connection' {
+        $graph.Responses.Enqueue([TimeoutException]::new('Response lost'))
+        $caught = $null
+        try { Get-IntuneWin32App -ID app -StrictGraph } catch { $caught = $_ }
+        $caught.FullyQualifiedErrorId | Should -Be GraphRequestFailed
+        $caught.Exception.Data['StatusCode'] | Should -Be 0
+        $caught.Exception.Data['Method'] | Should -Be 'GET'
+        $caught.Exception.Data['Operation'] | Should -Be 'App'
+        $caught.Exception.Data['Page'] | Should -Be 1
+        $graph.Requests.Count | Should -Be 1
+    }
+
+    It 'does not accept a redirect with a plausible JSON body or follow it' {
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status 307 -Content '{"id":"app"}'))
+        { Get-IntuneWin32App -ID app -StrictGraph } | Should -Throw -ErrorId GraphRequestFailed
+        $graph.Requests.Count | Should -Be 1
+    }
+
+    It 'accepts returned HTTP <Status> with a valid write response' -ForEach @(
+        @{ Status = 200 }
+        @{ Status = 204 }
+        @{ Status = 299 }
+    ) {
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status $Status))
+        Remove-IntuneWin32AppAssignmentById -AppID app -AssignmentID item
+        $graph.Requests.Count | Should -Be 1
+    }
+
+    It 'requires a created ID on successful HTTP status, including empty success responses' {
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status 201 -Content ([Text.Encoding]::UTF8.GetBytes('{"id":"created"}'))))
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status 204))
+        $create = { Invoke-MSGraphOperation -Post -Resource 'deviceAppManagement/mobileApps' -Body '{}' -StrictGraph -RequireId }
+        (& $module $create).id | Should -Be 'created'
+        $caught = $null
+        try { & $module $create } catch { $caught = $_ }
+        $caught.FullyQualifiedErrorId | Should -Be GraphWriteOutcomeUnknown
+        $caught.Exception.Data['StatusCode'] | Should -Be 204
+        $caught.Exception.Data['Operation'] | Should -Be 'Apps'
+        $graph.Requests.Count | Should -Be 2
+    }
+
+    It 'rejects <Case> even when the service returned HTTP 200' -ForEach @(
+        @{ Case = 'a single-item array'; Content = '[{"id":"app"}]' }
+        @{ Case = 'an invalid object'; Content = '{"id":"sensitive"' }
+    ) {
+        $graph.Responses.Enqueue((New-GraphTestResponse -Status 200 -Content $Content))
+        $caught = $null
+        try { Get-IntuneWin32App -ID app -StrictGraph } catch { $caught = $_ }
+        $caught.FullyQualifiedErrorId | Should -Be GraphResponseInvalid
+        $caught.Exception.Message | Should -Not -Match 'sensitive'
+        $caught.Exception.Data['StatusCode'] | Should -Be 200
+        $graph.Requests.Count | Should -Be 1
+    }
+
+    It 'classifies HTTP 404 on <Operation> page <Page> without exposing identifiers or query data' -ForEach @(
+        @{ Operation = 'App'; Page = 1 }
+        @{ Operation = 'Assignments'; Page = 1 }
+        @{ Operation = 'Assignments'; Page = 2 }
+        @{ Operation = 'Group'; Page = 1 }
+        @{ Operation = 'Assignment'; Page = 1 }
+    ) {
+        if ($Operation -in 'Assignments', 'Group') {
+            $graph.Responses.Enqueue([pscustomobject]@{ id = 'private-id' })
+        }
+        if ($Page -eq 2) {
+            $graph.Responses.Enqueue([pscustomobject]@{
+                value             = @()
+                '@odata.nextLink' = 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/private-id/assignments?token=private-token'
+            })
+        }
+        if ($Operation -eq 'Group') {
+            $graph.Responses.Enqueue([pscustomobject]@{ value = @(
+                @{ id = 'item'; intent = 'available'; target = @{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'private-group' } }
+            ) })
+        }
+        $graph.Responses.Enqueue((New-GraphTestFailure -Status 404))
+        $caught = $null
+        try {
+            if ($Operation -eq 'Assignment') {
+                Remove-IntuneWin32AppAssignmentById -AppID private-id -AssignmentID item
+            }
+            else { Get-IntuneWin32AppAssignment -ID private-id -StrictGraph }
+        }
+        catch { $caught = $_ }
+
+        $expectedMethod = if ($Operation -eq 'Assignment') { 'DELETE' } else { 'GET' }
+        $caught.FullyQualifiedErrorId | Should -Be GraphRequestFailed
+        $caught.Exception.Data['StatusCode'] | Should -Be 404
+        $caught.Exception.Data['Method'] | Should -Be $expectedMethod
+        $caught.Exception.Data['Operation'] | Should -Be $Operation
+        $caught.Exception.Data['Page'] | Should -Be $Page
+        ($caught.Exception.Data.Values -join ',') | Should -Not -Match 'private-|https:'
+        $caught.Exception.Message | Should -Not -Match 'private-|https:'
+        $graph.Sleeps.Count | Should -Be 0
+    }
+
+    It 'rejects a delay of <Delay> without sleeping or shortening the service delay' -ForEach @(
+        @{ Delay = '121' }
+        @{ Delay = '2147483' }
+        @{ Delay = 'Thu, 31 Dec 2099 23:59:59 GMT' }
+    ) {
+        $graph.Responses.Enqueue((New-GraphTestFailure -Status 429 -Headers @{ 'Retry-After' = $Delay }))
+        { Remove-IntuneWin32App -ID app -StrictGraph } | Should -Throw -ErrorId GraphRequestFailed
+        $graph.Requests.Count | Should -Be 1
+        $graph.Sleeps.Count | Should -Be 0
+    }
+
+    It 'uses the full HTTP date delay at the boundary' {
+        $now = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $delay = & $module {
+            param($reference)
+            $headers = @{ 'Retry-After' = $reference.AddSeconds(120).ToString('r') }
+            Get-GraphRetryAfter -Headers $headers -Now $reference
+        } $now
+        $delay | Should -Be 120
+    }
+
+    It 'honors the maximum allowed delay without shortening it' {
+        $graph.Responses.Enqueue((New-GraphTestFailure -Status 429 -Headers @{ 'Retry-After' = '120' }))
+        $graph.Responses.Enqueue($null)
+        Remove-IntuneWin32App -ID app -StrictGraph 3>$null
+        $graph.Requests.Count | Should -Be 2
+        $graph.Sleeps.Count | Should -Be 1
+        $graph.Sleeps[0] | Should -Be 120
+    }
+
+    It 'stops before sleeping past the operation budget' {
+        $graph.Responses.Enqueue((New-GraphTestFailure -Status 429 -Headers @{ 'Retry-After' = '20' }))
+        {
+            & $module {
+                $request = @{ Method = 'GET'; Uri = 'https://graph.microsoft.com/beta/items' }
+                Invoke-StrictGraphOperation -Request $request -MaxAttempts 10 -MaxSeconds 15
+            }
+        } | Should -Throw -ErrorId GraphRequestFailed
+        $graph.Requests.Count | Should -Be 1
+        $graph.Requests[0].Options.TimeoutSec | Should -BeLessOrEqual 15
+        $graph.Sleeps.Count | Should -Be 0
+    }
+
+    It 'never returns partial results when unique links exceed the page ceiling' {
+        foreach ($index in 1, 2, 3) {
+            $graph.Responses.Enqueue([pscustomobject]@{
+                value             = @(@{ id = "item-$index" })
+                '@odata.nextLink' = "https://graph.microsoft.com/beta/items?next=$index"
+            })
+        }
+        $received = [System.Collections.Generic.List[object]]::new()
+        $caught = $null
+        try {
+            & $module {
+                $request = @{ Method = 'GET'; Uri = 'https://graph.microsoft.com/beta/items' }
+                Invoke-StrictGraphOperation -Request $request -MaxAttempts 10 -MaxPages 2 -Collection
+            } | ForEach-Object { $received.Add($_) }
+        }
+        catch { $caught = $_ }
+        $caught.FullyQualifiedErrorId | Should -Be GraphResponseInvalid
+        $caught.Exception.Data['Page'] | Should -Be 3
+        $caught.Exception.Data['StatusCode'] | Should -Be 0
+        $graph.Requests.Count | Should -Be 2
+        $received.Count | Should -Be 0
+    }
+}
+
 Describe 'Strict Graph writes' {
     BeforeEach { $graph = Reset-GraphTest -Module $module }
 
     It 'never replays an applied <Verb> after <Failure>' -ForEach @(
         foreach ($verb in 'POST', 'PATCH', 'PUT', 'DELETE') {
-            foreach ($fault in 408, 500, 502, 503, 504, 'timeout', 'disconnect') {
+            foreach ($fault in 307, 308, 408, 500, 502, 503, 504, 'timeout', 'disconnect') {
                 @{ Verb = $verb; Failure = $fault }
             }
         }
@@ -39,7 +264,8 @@ Describe 'Strict Graph writes' {
         $graph.Requests.Count | Should -Be 1
         $graph.Requests[0].Method | Should -Be $Verb
         $graph.Requests[0].MaxRedirects | Should -Be 0
-        if ($PSVersionTable.PSVersion.Major -ge 7) { $graph.Requests[0].MaxRetries | Should -Be 0 }
+        $graph.Requests[0].Options.UseBasicParsing | Should -BeTrue
+        $graph.Requests[0].Options.TimeoutSec | Should -Be 120
         $graph.Sleeps.Count | Should -Be 0
 
         # Read back state after uncertainty. A matching read needs no further write.

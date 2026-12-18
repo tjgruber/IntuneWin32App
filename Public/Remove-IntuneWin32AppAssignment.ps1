@@ -27,7 +27,7 @@ function Remove-IntuneWin32AppAssignment {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-04-29
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-04-29) Function created
@@ -36,6 +36,7 @@ function Remove-IntuneWin32AppAssignment {
         1.0.3 - (2023-09-04) Updated with Test-AccessToken function
         1.0.4 - (2026-02-04) Fixed issue causing incorrect behavior when empty assignments list is returned (@tjgruber)
         1.0.5 - (2026-12-16) Require explicit bulk scope for strict callers and honor WhatIf.
+        1.0.6 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -55,6 +56,8 @@ function Remove-IntuneWin32AppAssignment {
         [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Only the legacy signature implies bulk deletion. A false switch in a
         # splatted argument list must never fall back to that signature.
         if ($PSBoundParameters.ContainsKey('StrictGraph') -or $PSBoundParameters.ContainsKey('AllAssignments')) {
@@ -72,9 +75,6 @@ function Remove-IntuneWin32AppAssignment {
         if ($StrictGraph -and ($PSCmdlet.ParameterSetName -ne 'ID' -or -not (Test-GraphResourceId -Id $ID))) {
             throw 'Strict removal requires one valid app ID.'
         }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         switch ($PSCmdlet.ParameterSetName) {

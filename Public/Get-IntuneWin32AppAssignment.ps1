@@ -20,7 +20,7 @@ function Get-IntuneWin32AppAssignment {
 
     .PARAMETER StrictGraph
         Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
-        Include AppID and AssignmentID in every result for precise removal.
+        Include AppID, AssignmentID and AutoUpdateSettings for comparison and precise removal.
 
     .EXAMPLE
         Get-IntuneWin32AppAssignment -ID $appId -StrictGraph
@@ -29,7 +29,7 @@ function Get-IntuneWin32AppAssignment {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-04-29
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-04-29) Function created
@@ -41,6 +41,7 @@ function Get-IntuneWin32AppAssignment {
         1.0.6 - (2023-09-04) Updated with Test-AccessToken function. Added new properties in the output of assignments, such as FilterID, FilterType, DeliveryOptimizationPriority, Notifications, RestartSettings and InstallTimeSettings.
         1.0.7 - (2024-01-05) Improved the property output from function to include the same properties independent of the parameter set name used
         1.0.8 - (2026-12-16) Expose app and assignment IDs and require complete reads in strict mode.
+        1.0.9 - (2026-12-17) Enforce strict authentication and return auto-update settings on strict reads.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -66,13 +67,12 @@ function Get-IntuneWin32AppAssignment {
         [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
         if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         # Construct list of Win32 apps to query for assignments
@@ -191,6 +191,7 @@ function Get-IntuneWin32AppAssignment {
                                         if ($StrictGraph) {
                                             $PSObject | Add-Member -NotePropertyName AppID -NotePropertyValue $Win32MobileApp.id
                                             $PSObject | Add-Member -NotePropertyName AssignmentID -NotePropertyValue $Win32AppAssignment.id
+                                            $PSObject | Add-Member -NotePropertyName AutoUpdateSettings -NotePropertyValue $Win32AppAssignment.settings.autoUpdateSettings
                                         }
                                         $Win32AppAssignmentList.Add($PSObject) | Out-Null
                                     }
@@ -240,6 +241,7 @@ function Get-IntuneWin32AppAssignment {
                                 if ($StrictGraph) {
                                     $PSObject | Add-Member -NotePropertyName AppID -NotePropertyValue $Win32MobileApp.id
                                     $PSObject | Add-Member -NotePropertyName AssignmentID -NotePropertyValue $Win32AppAssignment.id
+                                    $PSObject | Add-Member -NotePropertyName AutoUpdateSettings -NotePropertyValue $Win32AppAssignment.settings.autoUpdateSettings
                                 }
                                 $Win32AppAssignmentList.Add($PSObject) | Out-Null
                             }

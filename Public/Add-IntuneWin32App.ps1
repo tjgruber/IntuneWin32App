@@ -79,10 +79,11 @@ function Add-IntuneWin32App {
         Specify the name of either a single or an array of Scope Tag names to be set instead of the Default tag.
 
     .PARAMETER UseAzCopy
-        Specify the UseAzCopy parameter switch when adding an application with source files larger than 500MB.
+        Use AzCopy for packages with at least 100 MB of unencrypted content. StrictGraph requires
+        azcopy on PATH and checks for it before creating the app. Smaller packages use native upload.
 
     .PARAMETER AzCopyWindowStyle
-        Specify whether the AzCopy content transfer progress should use -WindowStyle Hidden or -NoNewWindow parameters for Start-Process. NoNewWindow will show transfer output, Hidden will not show progress but will support multi-threaded jobs.
+        Specify Hidden or NoNewWindow to control the AzCopy window.
 
     .PARAMETER UnattendedInstall
         Specify to enforce the MSI installer to run silently, with /quiet added to the install command line of the Win32 application.
@@ -93,6 +94,8 @@ function Add-IntuneWin32App {
     .PARAMETER CreatedAppId
         Pass a reference to a writable, untyped or string variable to capture the ID immediately after app creation, before
         category and content operations. Cleared on entry. The ID alone does not prove upload success.
+        A reference to a property or index can point to a temporary value. Use a variable as shown below.
+        After a strict call fails, the error's Exception.Data['CreatedAppId'] also carries any captured ID.
 
     .PARAMETER StrictGraph
         Stop on failed or incomplete Graph requests and prevent automatic retries of ambiguous writes.
@@ -108,7 +111,7 @@ function Add-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-12-16
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -130,6 +133,7 @@ function Add-IntuneWin32App {
         1.1.1 - (2023-09-02) Added parameter MaximumInstallationTimeInMinutes. Updated with Test-AccessToken function.
         1.1.2 - (2024-12-19) Added logic to make Expand folder unique to avoid file access conflicts. (tjgruber)
         1.1.3 - (2026-12-16) Added early ID capture and opt-in strict Graph handling throughout app creation.
+        1.1.4 - (2026-12-17) Check local upload requirements before strict creation and preserve the ID on subsequent errors.
     #>
 
     [CmdletBinding(SupportsShouldProcess=$true, DefaultParameterSetName = "MSI")]
@@ -144,7 +148,7 @@ function Add-IntuneWin32App {
             }
             else {
                 # Check if full path exist
-                if (Test-Path -Path $_) {
+                if ((Test-Path -LiteralPath $_) -or (Test-Path -Path $_)) {
                     # Check if file extension is intunewin
                     if ([System.IO.Path]::GetExtension((Split-Path -Path $_ -Leaf)) -like ".intunewin") {
                         return $true
@@ -271,7 +275,7 @@ function Add-IntuneWin32App {
         [ValidateNotNullOrEmpty()]
         [string[]]$ScopeTagName,
 
-        [parameter(Mandatory = $false, ParameterSetName = "MSI", HelpMessage = "Specify the UseAzCopy parameter switch when adding an application with source files larger than 500MB.")]
+        [parameter(Mandatory = $false, ParameterSetName = "MSI", HelpMessage = "Use AzCopy for packages of 100 MB or more.")]
         [parameter(Mandatory = $false, ParameterSetName = "EXE")]
         [ValidateNotNullOrEmpty()]
         [switch]$UseAzCopy,
@@ -298,6 +302,9 @@ function Add-IntuneWin32App {
         [switch]$StrictGraph
     )
     Begin {
+        if ($StrictGraph -or $PSBoundParameters.ContainsKey('CreatedAppId')) {
+            $ErrorActionPreference = 'Stop'
+        }
         if ($PSBoundParameters.ContainsKey('CreatedAppId')) {
             # An empty string also exposes references that silently convert null to zero.
             try {
@@ -330,22 +337,27 @@ function Add-IntuneWin32App {
             APIVersion  = 'Beta'
         }
 
-        # Archive helpers report some failures with a warning followed by break.
-        $archiveOptions = @{}
+        $appId = $null
         $extractionFolder = $null
-        if ($StrictGraph) {
-            $archiveOptions.WarningAction = 'Stop'
-        }
-
         try {
             # Attempt to gather all possible meta data from specified .intunewin file
             Write-Verbose -Message "Attempting to gather additional meta data from .intunewin file: $($FilePath)"
-            $IntuneWinXMLMetaData = Get-IntuneWin32AppMetaData -FilePath $FilePath -ErrorAction Stop @archiveOptions
             if ($StrictGraph) {
-                $payloadName = $IntuneWinXMLMetaData.ApplicationInfo.FileName
-                if ([string]::IsNullOrWhiteSpace($payloadName) -or $payloadName -in '.', '..' -or $payloadName -match '[\\/:*?\[\]]') {
-                    throw 'Expected a single payload file name in the package metadata.'
+                # Resolve relative paths in the caller's PowerShell location before using .NET file APIs.
+                $package = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+                if ($package -isnot [System.IO.FileInfo]) { throw 'Expected one local .intunewin file.' }
+                $FilePath = $package.FullName
+                $folder = Join-Path -Path $package.DirectoryName -ChildPath ('Expand_' + [guid]::NewGuid().ToString('N'))
+                $extractionFolder = (New-Item -Path $folder -ItemType Directory -ErrorAction Stop).FullName
+                $prepared = Expand-IntuneWin32UploadPackage -FilePath $FilePath -Destination $extractionFolder
+                $IntuneWinXMLMetaData = $prepared.Metadata
+                $IntuneWinFilePath = $prepared.Payload
+                if ($UseAzCopy -and [Math]::Round($prepared.Size / 1MB, 2) -ge 100) {
+                    $azCopyPath = Resolve-AzCopyPath
                 }
+            }
+            else {
+                $IntuneWinXMLMetaData = Get-IntuneWin32AppMetaData -FilePath $FilePath -ErrorAction Stop
             }
 
             if ($null -ne $IntuneWinXMLMetaData) {
@@ -627,14 +639,9 @@ function Add-IntuneWin32App {
                     else {
                         Write-Verbose -Message "Successfully created contentVersions resource with ID: $($Win32MobileAppContentVersionRequest.id)"
 
-                        # Extract compressed .intunewin file to subfolder
-                        $SubFolderName = "Expand_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
-                        if ($StrictGraph) {
-                            $extractionFolder = Join-Path -Path (Split-Path -Path $FilePath -Parent) -ChildPath $SubFolderName
-                        }
-                        $IntuneWinFilePath = Expand-IntuneWin32AppCompressedFile -FilePath $FilePath -FileName $IntuneWinXMLMetaData.ApplicationInfo.FileName -FolderName $SubFolderName @archiveOptions
-                        if ($StrictGraph -and -not (Test-Path -LiteralPath $IntuneWinFilePath -PathType Leaf)) {
-                            throw 'The package payload could not be extracted.'
+                        if (-not $StrictGraph) {
+                            $SubFolderName = "Expand_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
+                            $IntuneWinFilePath = Expand-IntuneWin32AppCompressedFile -FilePath $FilePath -FileName $IntuneWinXMLMetaData.ApplicationInfo.FileName -FolderName $SubFolderName
                         }
                         if ($null -ne $IntuneWinFilePath) {
                             # Create a new file entry in Intune for the upload of the .intunewin file
@@ -643,7 +650,7 @@ function Add-IntuneWin32App {
                                 "@odata.type" = "#microsoft.graph.mobileAppContentFile"
                                 "name" = [System.IO.Path]::GetFileName($FilePath)
                                 "size" = [int64]$IntuneWinXMLMetaData.ApplicationInfo.UnencryptedContentSize
-                                "sizeEncrypted" = (Get-Item -Path $IntuneWinFilePath).Length
+                                "sizeEncrypted" = (Get-Item -LiteralPath $IntuneWinFilePath).Length
                                 "manifest" = $null
                                 "isDependency" = $false
                             }
@@ -674,6 +681,7 @@ function Add-IntuneWin32App {
                                     }
                                     else {
                                         try {
+                                            if ($StrictGraph) { $uploadOptions.AzCopyPath = $azCopyPath }
                                             Write-Verbose -Message "Using AzCopy.exe method for file transfer"
                                             Invoke-AzureCopyUtility @uploadOptions -WindowStyle $AzCopyWindowStyle -ErrorAction Stop
                                         }
@@ -761,6 +769,7 @@ function Add-IntuneWin32App {
             }
         }
         catch [System.Exception] {
+            if ($StrictGraph -and $appId) { $_.Exception.Data['CreatedAppId'] = $appId }
             if ($StrictGraph -or $_.Exception.Data.Contains('CreatedAppId')) { throw }
             Write-Warning -Message "An error occurred while creating the Win32 application. Error message: $($_.Exception.Message)"
         }
