@@ -27,7 +27,7 @@ function Get-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -38,6 +38,7 @@ function Get-IntuneWin32App {
         1.0.5 - (2023-09-04) Updated with Test-AccessToken function
         1.0.6 - (2026-12-16) Require complete, matching Graph responses in strict mode.
         1.0.7 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
+        1.0.8 - (2026-12-18) Return single app matches when listing or filtering on Windows PowerShell.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = "Default")]
@@ -62,11 +63,12 @@ function Get-IntuneWin32App {
         }
     }
     Process {
+        # Keep collection results as arrays. A single PSCustomObject has no implicit Count on Windows PowerShell.
         switch ($PSCmdlet.ParameterSetName) {
             "DisplayName" {
                 $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
-                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
-                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                     Write-Verbose -Message "Retrieved $($Win32MobileApps.Count) total Win32 apps from tenant"
                     if ($StrictGraph) {
                         foreach ($item in $Win32MobileApps) {
@@ -77,7 +79,7 @@ function Get-IntuneWin32App {
                     }
                     Write-Verbose -Message "Filtering for Win32 apps matching displayName using pattern: *$($DisplayName)*"
                     $Win32MobileApps = $Win32MobileApps | Where-Object { $_.displayName -like "*$($DisplayName)*" }
-                    if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                    if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                         Write-Verbose -Message "Found $($Win32MobileApps.Count) app(s) matching the display name filter"
                         foreach ($Win32MobileApp in $Win32MobileApps) {
                             $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
@@ -113,8 +115,8 @@ function Get-IntuneWin32App {
             }
             default {
                 $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
-                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
-                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                     foreach ($Win32MobileApp in $Win32MobileApps) {
                         $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
                         $Win32AppList.Add($Win32App)

@@ -186,6 +186,12 @@ Strict duplicate detection compares group ID, inclusion or exclusion, and intent
 
 Strict adds reject restart details without an enabled grace period and local-time settings without an availability or deadline time. An explicit auto-update setting requires an available assignment on an app that supersedes another app. Strict updates honor explicitly supplied false values for featured status and available uninstall.
 
+### Reading dates in strict mode
+
+Strict Graph responses preserve ISO 8601 timestamps as strings on Windows PowerShell 5.1 and PowerShell 7.5 or later. On PowerShell 7.0 through 7.4, the built-in JSON parser converts recognized timestamps to `DateTime` values. An explicit offset can become the host's local time. Default calls continue to use `Invoke-RestMethod`.
+
+When comparing `InstallTimeSettings`, check `useLocalTime` first. For UTC assignments, compare the instants in UTC, including fractional seconds. For device-local assignments, compare the clock fields as supplied, even when the timestamp ends in `Z`. Avoid converting those fields to the host's time zone.
+
 ### Removing multiple assignments
 
 **`Remove-IntuneWin32AppAssignment` is a bulk command.** Existing calls with only `-ID` or `-DisplayName` still request removal of every assignment on the app. The command now honors `-WhatIf` even for those calls.

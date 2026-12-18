@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed missing results on Windows PowerShell when `Get-IntuneWin32App` or `Get-IntuneWin32AppAssignment` finds just one app or assignment, including after filtering by display name.
 - Added per-call `-StrictGraph` handling for sign-in, app management and assignment commands. Failed reads terminate without returning partial results. Ambiguous Graph writes stop with `GraphWriteOutcomeUnknown`. GET service retries and throttling retries with a valid `Retry-After` remain available.
 - Added `-CreatedAppId` to capture a new app ID before subsequent operations finish.
 - Added direct group assignment filtering by `-FilterID` and mode. Strict duplicate checks distinguish inclusion, exclusion and intent.
@@ -11,6 +12,7 @@
 - Strict validation stops before requests even when the caller suppresses errors. Graph writes require a 2xx response. Retry delays, operation time and pagination are bounded. Request errors include the resource type and page.
 - Strict creation verifies the local package and selected upload method before creating the app. Large strict uploads with `-UseAzCopy` require AzCopy on PATH.
 - Strict assignment reads also expose auto-update settings. Strict writes validate settings and device-local times. Strict app updates honor explicit false values.
+- Strict Graph responses preserve ISO 8601 timestamps as strings on Windows PowerShell 5.1 and PowerShell 7.5 or later. PowerShell 7.0 through 7.4 can return `DateTime` values for these fields. Default calls keep their existing date handling.
 - Added offline tests covering both default and strict handling and a runner that requires every test to pass.
 
 ## 1.5.0

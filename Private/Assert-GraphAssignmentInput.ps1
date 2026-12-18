@@ -1,4 +1,4 @@
-function Assert-GraphAssignmentParameters {
+function Assert-GraphAssignmentInput {
     # Check the caller's explicit values before any strict assignment lookup.
     [CmdletBinding()]
     param(

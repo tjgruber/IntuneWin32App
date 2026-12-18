@@ -168,7 +168,7 @@ function Add-IntuneWin32AppAssignmentAllDevices {
         }
 
         if ($StrictGraph) {
-            Assert-GraphAssignmentParameters -Parameters $PSBoundParameters
+            Assert-GraphAssignmentInput -Parameters $PSBoundParameters
         }
 
         # PowerShell binds offset timestamps as local DateTime values.

@@ -29,7 +29,7 @@ function Get-IntuneWin32AppAssignment {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-04-29
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-04-29) Function created
@@ -42,6 +42,7 @@ function Get-IntuneWin32AppAssignment {
         1.0.7 - (2024-01-05) Improved the property output from function to include the same properties independent of the parameter set name used
         1.0.8 - (2026-12-16) Expose app and assignment IDs and require complete reads in strict mode.
         1.0.9 - (2026-12-17) Enforce strict authentication and return auto-update settings on strict reads.
+        1.0.10 - (2026-12-18) Return single app and assignment matches on Windows PowerShell.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -78,10 +79,11 @@ function Get-IntuneWin32AppAssignment {
         # Construct list of Win32 apps to query for assignments
         $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
 
+        # Keep collection results as arrays. A single PSCustomObject has no implicit Count on Windows PowerShell.
         switch ($PSCmdlet.ParameterSetName) {
             "DisplayName" {
-                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
-                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                     if ($StrictGraph) {
                         foreach ($item in $Win32MobileApps) {
                             if ($item.displayName -isnot [string] -or [string]::IsNullOrWhiteSpace($item.displayName)) {
@@ -91,7 +93,7 @@ function Get-IntuneWin32AppAssignment {
                     }
                     Write-Verbose -Message "Filtering for Win32 apps matching displayName: $($DisplayName)"
                     $Win32MobileApps = $Win32MobileApps | Where-Object { $_.displayName -like "*$($DisplayName)*" }
-                    if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                    if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                         foreach ($Win32MobileApp in $Win32MobileApps) {
                             $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
                             $Win32AppList.Add($Win32App)
@@ -121,8 +123,8 @@ function Get-IntuneWin32AppAssignment {
                 }
             }
             "Group" {
-                $Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
-                if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
+                if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                     foreach ($Win32MobileApp in $Win32MobileApps) {
                         $Win32AppList.Add($Win32MobileApp) | Out-Null
                     }
@@ -141,8 +143,8 @@ function Get-IntuneWin32AppAssignment {
             foreach ($Win32MobileApp in $Win32AppList) {
                 try {
                     # Attempt to call Graph and retrieve all assignments for each Win32 app
-                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)/assignments" -ErrorAction Stop -Collection -StrictGraph:$StrictGraph
-                    if ($null -ne $Win32AppAssignmentResponse -and ($StrictGraph -or $Win32AppAssignmentResponse.Count -gt 0)) {
+                    [object[]]$Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)/assignments" -ErrorAction Stop -Collection -StrictGraph:$StrictGraph
+                    if ($null -ne $Win32AppAssignmentResponse -and $Win32AppAssignmentResponse.Count -gt 0) {
                         if ($StrictGraph) {
                             foreach ($assignment in $Win32AppAssignmentResponse) {
                                 Assert-GraphAssignment -Assignment $assignment

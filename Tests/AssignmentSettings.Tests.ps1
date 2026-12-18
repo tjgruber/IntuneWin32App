@@ -118,6 +118,62 @@ Describe 'Assignment settings for <Target>' -ForEach @(
     }
 }
 
+Describe 'Assignment time readback' {
+    BeforeEach {
+        $graph = Reset-GraphTest -Module $module
+        $graph.Responses.Enqueue([pscustomobject]@{ id = 'app' })
+        $times = [pscustomobject]@{
+            useLocalTime     = $false
+            startDateTime    = $null
+            deadlineDateTime = $null
+        }
+        $assignment = [pscustomobject]@{
+            id       = 'assignment'
+            intent   = 'required'
+            target   = @{ '@odata.type' = '#microsoft.graph.allDevicesAssignmentTarget' }
+            settings = @{ installTimeSettings = $times }
+        }
+        $graph.Responses.Enqueue([pscustomobject]@{ value = @($assignment) })
+    }
+
+    It 'reads a strict <Case> deadline with fractional seconds' -ForEach @(
+        @{ Case = 'UTC'; DeviceLocal = $false; Timestamp = '2020-02-29T23:00:00.1234567Z' }
+        @{ Case = 'day-crossing offset'; DeviceLocal = $false; Timestamp = '2020-03-01T01:00:00.1234567+02:00' }
+        @{ Case = 'device-local'; DeviceLocal = $true; Timestamp = '2020-02-29T23:00:00.1234567Z' }
+    ) {
+        $times.useLocalTime = $DeviceLocal
+        $times.deadlineDateTime = $Timestamp
+        $result = Get-IntuneWin32AppAssignment -ID app -StrictGraph
+        ($graph.Requests.Method -join ',') | Should -Be 'GET,GET'
+        $result.InstallTimeSettings.useLocalTime | Should -Be $DeviceLocal
+        $result.InstallTimeSettings.startDateTime | Should -BeNullOrEmpty
+
+        $deadline = $result.InstallTimeSettings.deadlineDateTime
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        if ($PSVersionTable.PSVersion.Major -eq 5 -or $PSVersionTable.PSVersion -ge [version]'7.5') {
+            $deadline | Should -BeOfType ([string])
+            $deadline | Should -BeExactly $Timestamp
+            $value = [DateTimeOffset]::Parse($deadline, $culture)
+        }
+        else {
+            $deadline | Should -BeOfType ([datetime])
+            $value = [DateTimeOffset]$deadline
+        }
+        $clock = if ($DeviceLocal) { $value.DateTime } else { $value.UtcDateTime }
+        $clock.ToString('yyyy-MM-dd HH:mm:ss.fffffff', $culture) | Should -BeExactly '2020-02-29 23:00:00.1234567'
+    }
+
+    It 'preserves the date types returned by the default transport' {
+        $times.startDateTime = [datetime]::new(2020, 2, 29, 0, 5, 0, [DateTimeKind]::Utc)
+        $times.deadlineDateTime = '2020-03-01T01:00:00.1234567+02:00'
+        $result = Get-IntuneWin32AppAssignment -ID app
+        $result.InstallTimeSettings.startDateTime | Should -BeOfType ([datetime])
+        $result.InstallTimeSettings.startDateTime | Should -Be $times.startDateTime
+        $result.InstallTimeSettings.deadlineDateTime | Should -BeOfType ([string])
+        $result.InstallTimeSettings.deadlineDateTime | Should -BeExactly $times.deadlineDateTime
+    }
+}
+
 Describe 'Set-IntuneWin32App optional booleans' {
     BeforeEach {
         $graph = Reset-GraphTest -Module $module
