@@ -8,7 +8,7 @@ function Remove-IntuneWin32AppAssignment {
         Calls that omit both AllAssignments and StrictGraph retain the original bulk behavior.
 
     .PARAMETER DisplayName
-        Specify the display name for a Win32 application.
+        Specify a name or wildcard pattern that matches exactly one Win32 application.
 
     .PARAMETER ID
         Specify the ID for a Win32 application.
@@ -27,7 +27,7 @@ function Remove-IntuneWin32AppAssignment {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-04-29
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-04-29) Function created
@@ -37,6 +37,7 @@ function Remove-IntuneWin32AppAssignment {
         1.0.4 - (2026-02-04) Fixed issue causing incorrect behavior when empty assignments list is returned (@tjgruber)
         1.0.5 - (2026-12-16) Require explicit bulk scope for strict callers and honor WhatIf.
         1.0.6 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
+        1.0.7 - (2026-12-18) Handle single results and require a complete read and a unique app before removal.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -77,32 +78,10 @@ function Remove-IntuneWin32AppAssignment {
         }
     }
     Process {
-        switch ($PSCmdlet.ParameterSetName) {
-            "DisplayName" {
-                $MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps"
-                if ($MobileApps.Count -ge 1) {
-                    $Win32MobileApps = $MobileApps | Where-Object { $_.'@odata.type' -like "#microsoft.graph.win32LobApp" }
-                    if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
-                        $Win32App = $Win32MobileApps | Where-Object { $_.displayName -like $DisplayName }
-                        if ($null -ne $Win32App) {
-                            Write-Verbose -Message "Detected Win32 app with ID: $($Win32App.id)"
-                            $Win32AppID = $Win32App.id
-                        }
-                        else {
-                            Write-Warning -Message "Query for Win32 apps returned empty a result, no apps matching the specified search criteria was found"
-                        }
-                    }
-                    else {
-                        Write-Warning -Message "Query for Win32 apps returned empty a result, no apps matching type 'win32LobApp' was found in tenant"
-                    }
-                }
-                else {
-                    Write-Warning -Message "Query for mobileApps resources returned empty"
-                }
-            }
-            "ID" {
-                $Win32AppID = $ID
-            }
+        $Win32AppID = $ID
+        if ($PSCmdlet.ParameterSetName -eq 'DisplayName') {
+            $Win32AppID = Resolve-GraphWin32AppId -DisplayName $DisplayName
+            if (-not $Win32AppID) { return }
         }
 
         if (-not([string]::IsNullOrEmpty($Win32AppID))) {
@@ -111,13 +90,9 @@ function Remove-IntuneWin32AppAssignment {
             if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, 'Remove all assignments')) { return }
             try {
                 # Attempt to call Graph and retrieve all assignments for Win32 app
-                $Win32AppAssignments = @(Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Collection -StrictGraph:$StrictGraph -ErrorAction Stop)
+                $Win32AppAssignments = @(Get-GraphAssignmentForRemoval -AppID $Win32AppID -StrictGraph:$StrictGraph)
                 if ($null -ne $Win32AppAssignments -and $Win32AppAssignments.Count -gt 0) {
                     Write-Verbose -Message "Count of assignments for Win32 app before attempted removal process: $(($Win32AppAssignments | Measure-Object).Count)"
-
-                    if ($StrictGraph) {
-                        foreach ($item in $Win32AppAssignments) { Assert-GraphAssignment -Assignment $item }
-                    }
 
                     # Process each assignment for removal
                     foreach ($Win32AppAssignment in $Win32AppAssignments) {

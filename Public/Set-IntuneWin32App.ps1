@@ -46,7 +46,9 @@ function Set-IntuneWin32App {
         Provide an array of a single or multiple OrderedDictionary objects as detection rules that will be used for the Win32 application.
 
     .PARAMETER CategoryName
-        Specify the name of either a single or an array of category names for the Win32 application.
+        Specify one or more category names. Each must resolve to a unique category
+        before the update request is sent. A failed lookup warns and stops the
+        operation, or throws with StrictGraph.
 
     .PARAMETER Icon
         Provide a Base64 encoded string of the PNG/JPG/JPEG file.
@@ -84,7 +86,7 @@ function Set-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-01-25
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2023-01-25) Function created
@@ -94,6 +96,8 @@ function Set-IntuneWin32App {
         1.0.4 - (2026-01-01) Added CategoryName, Icon, Install/Uninstall commands, RestartBehavior, MaximumInstallationTimeInMinutes, RequirementRule, AdditionalRequirementRule, and ReturnCode parameters with validation (PR #202)
         1.0.5 - (2026-12-16) Stop on inconclusive lookups and ambiguous updates in strict mode.
         1.0.6 - (2026-12-17) Honor explicit false settings and stop strict authentication failures.
+        1.0.7 - (2026-12-18) Recognize a single category on Windows PowerShell.
+        1.0.8 - (2026-12-18) Resolve every category before sending the update request.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -254,53 +258,26 @@ function Set-IntuneWin32App {
             if ($PSBoundParameters["AllowAvailableUninstall"] -or ($StrictGraph -and $PSBoundParameters.ContainsKey('AllowAvailableUninstall'))) {
                 $Win32AppBody.Add("allowAvailableUninstall", $AllowAvailableUninstall)
             }
-            if ($PSBoundParameters["CategoryName"]) {
-                # Process category names and lookup their IDs
-                Write-Verbose -Message "Processing category names"
-                $CategoryList = New-Object -TypeName "System.Collections.ArrayList"
-                
-                foreach ($CategoryNameItem in $CategoryName) {
-                    Write-Verbose -Message "Querying for category: $($CategoryNameItem)"
-                    try {
-                        $encodedName = if ($StrictGraph) {
-                            [uri]::EscapeDataString($CategoryNameItem.Replace("'", "''"))
-                        }
-                        else {
-                            [System.Web.HttpUtility]::UrlEncode($CategoryNameItem)
-                        }
-                        $Category = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$encodedName'" -ErrorAction "Stop" -Collection -StrictGraph:$StrictGraph
-                        
-                        if ($StrictGraph -and (@($Category).Count -ne 1 -or $Category.displayName -isnot [string] -or $Category.displayName -ne $CategoryNameItem)) {
-                            throw "Expected one category named '$CategoryNameItem'."
-                        }
-                        if ($null -ne $Category) {
-                            if ($StrictGraph -or $Category.Count -eq 1) {
-                                $PSObject = [PSCustomObject]@{
-                                    "@odata.type" = "#microsoft.graph.mobileAppCategory"
-                                    id = $Category.id
-                                    displayName = $Category.displayName
-                                }
-                                $CategoryList.Add($PSObject) | Out-Null
-                                Write-Verbose -Message "Found category '$($Category.displayName)' with ID: $($Category.id)"
-                            }
-                            else {
-                                Write-Warning -Message "Multiple categories found with name '$($CategoryNameItem)', skipping"
-                            }
-                        }
-                        else {
-                            Write-Warning -Message "Could not find category with name '$($CategoryNameItem)'"
+            if ($PSBoundParameters.ContainsKey('CategoryName')) {
+                # A PATCH replaces the set. Do not submit a subset after a failed lookup.
+                try {
+                    $categories = Get-GraphAppCategory -DisplayName $CategoryName -ForWrite -StrictGraph:$StrictGraph
+                }
+                catch {
+                    if ($StrictGraph) { throw }
+                    Write-Warning -Message "Cannot update the app because category resolution failed. $($_.Exception.Message)"
+                    return
+                }
+                $CategoryList = @(
+                    foreach ($category in $categories) {
+                        [pscustomobject]@{
+                            '@odata.type' = '#microsoft.graph.mobileAppCategory'
+                            id            = $category.id
+                            displayName   = $category.displayName
                         }
                     }
-                    catch {
-                        if ($StrictGraph) { throw }
-                        Write-Warning -Message "Error querying category '$($CategoryNameItem)': $($_.Exception.Message)"
-                    }
-                }
-                
-                if ($CategoryList.Count -ge 1) {
-                    Write-Verbose -Message "Adding $($CategoryList.Count) categories to Win32 app body"
-                    $Win32AppBody.Add("categories", $CategoryList)
-                }
+                )
+                $Win32AppBody.Add('categories', $CategoryList)
             }
             if ($PSBoundParameters["Icon"]) {
                 Write-Verbose -Message "Adding icon to Win32 app body"

@@ -16,13 +16,14 @@ function Add-IntuneWin32AppSupersedence {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-04-01
-        Updated:     2024-01-05
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-04-01) Function created
         1.0.1 - (2021-08-31) Updated to use new authentication header
         1.0.1 - (2023-09-04) Fixed adding a dependency to not overwrite existing supersedence rules, reported in PR #105 (thank you pvorselaars). Updated with Test-AccessToken function
         1.0.2 - (2024-01-05) Fixed a object property construction issue when creating the relationships table #122
+        1.0.3 - (2026-12-18) Keep existing dependency relationships and stop on incomplete reads.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -55,18 +56,28 @@ function Add-IntuneWin32AppSupersedence {
         if ($null -ne $Win32App) {
             $Win32AppID = $Win32App.id
 
-            # Check for existing dependency relations for Win32 app, as these relationships need to be included in the update
-            $Dependencies = Get-IntuneWin32AppDependency -ID $Win32AppID
+            if (-not (Test-GraphResourceId -Id $Win32AppID) -or $Win32AppID -ne $ID) {
+                Write-Warning -Message 'Cannot update relationships without a matching app ID.'
+                return
+            }
+            try {
+                $retained = @(Get-GraphAppRelationship -AppID $Win32AppID -Type Dependency -ForUpdate)
+            }
+            catch {
+                Write-Warning -Message "Cannot preserve existing dependency relationships. $($_.Exception.Message)"
+                return
+            }
 
             # Validate that the target Win32 app where supersedence is to be configured, is not passed in $Supersedence variable to prevent target app superseding itself
             if ($Win32AppID -notin $Supersedence.targetId) {
                 $Win32AppRelationshipsTable = [ordered]@{
-                    "relationships" = @(if ($Dependencies) { @($Supersedence; $Dependencies) } else { @($Supersedence) })
+                    "relationships" = @($Supersedence) + $retained
                 }
 
                 try {
+                    if (-not $PSCmdlet.ShouldProcess($Win32AppID, 'Add supersedence relationships')) { return }
                     # Attempt to call Graph and configure supersedence for Win32 app
-                    Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/updateRelationships" -Body ($Win32AppRelationshipsTable | ConvertTo-Json) -ErrorAction Stop
+                    Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/updateRelationships" -Body ($Win32AppRelationshipsTable | ConvertTo-Json -Depth 10) -ErrorAction Stop
                 }
                 catch [System.Exception] {
                     Write-Warning -Message "An error occurred while configuring supersedence for Win32 app: $($Win32AppID). Error message: $($_.Exception.Message)"

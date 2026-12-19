@@ -40,6 +40,10 @@ function Invoke-MSGraphOperation {
     .PARAMETER Collection
         In strict mode, require a collection envelope, including on the first page.
 
+    .PARAMETER RequireCompleteCollection
+        Stop if a collection read fails or is incomplete. Used before writes that depend
+        on the entire list. Other default reads keep their existing warning behavior.
+
     .PARAMETER ExpectedId
         In strict mode, require a single response with this resource ID.
 
@@ -50,7 +54,7 @@ function Invoke-MSGraphOperation {
         Author:      Nickolaj Andersen & Jan Ketil Skanke
         Contact:     @JankeSkanke @NickolajA
         Created:     2020-10-11
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-10-11) Function created
@@ -65,6 +69,8 @@ function Invoke-MSGraphOperation {
         1.0.7 - (2026-01-18) Fixed Issue #208: Ensured offline_access scope is included in automatic token refresh to maintain refresh token continuity
         1.0.8 - (2026-12-16) Add opt-in strict authentication, retry classification and complete paging.
         1.0.9 - (2026-12-17) Check strict HTTP status and limit retries and paging across an operation.
+        1.0.10 - (2026-12-18) Allow callers to require complete collections before changing existing resources.
+        1.0.11 - (2026-12-18) Accept a null response after a successful default write.
     #>
 
     param(
@@ -119,6 +125,9 @@ function Invoke-MSGraphOperation {
 
         [Parameter(ParameterSetName = 'GET')]
         [switch]$Collection,
+
+        [Parameter(ParameterSetName = 'GET')]
+        [switch]$RequireCompleteCollection,
 
         [Parameter(ParameterSetName = 'GET')]
         [string]$ExpectedId,
@@ -216,7 +225,7 @@ function Invoke-MSGraphOperation {
             $responseParams = @{
                 Request     = $RequestParams
                 MaxAttempts = $MaxRetryAttempts
-                Collection  = $Collection
+                Collection  = $Collection -or $RequireCompleteCollection
                 ExpectedId  = $ExpectedId
                 RequireId   = $RequireId
             }
@@ -226,7 +235,15 @@ function Invoke-MSGraphOperation {
         # Retain the original paging, warning and retry behavior for default calls.
         $GraphResponseList = New-Object -TypeName "System.Collections.ArrayList"
         $GraphResponseProcess = $true
+        if ($RequireCompleteCollection) {
+            $expectedCount = $null
+            $firstPage = [uri]$GraphURI
+            $seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        }
         do {
+            if ($RequireCompleteCollection -and (-not $seenPages.Add($GraphURI) -or $seenPages.Count -gt 1000)) {
+                throw 'Repeated continuation or page limit exceeded.'
+            }
             $RetryAttempt = 0
             $RequestSucceeded = $false
 
@@ -235,6 +252,38 @@ function Invoke-MSGraphOperation {
                     $RequestParams.Uri = $GraphURI
                     # Invoke Graph request
                     $GraphResponse = Invoke-RestMethod @RequestParams
+
+                    # A successful write can return no body. There is no object
+                    # to inspect for paging, and the write has already run.
+                    if ($null -eq $GraphResponse -and $PSCmdlet.ParameterSetName -ne 'GET') { return }
+
+                    if ($RequireCompleteCollection) {
+                        if ($GraphResponse -is [array] -or $null -ne $GraphResponse.error -or $GraphResponse.value -isnot [array]) {
+                            throw 'Expected a collection response.'
+                        }
+                        # A single null or false row can otherwise look like an empty list.
+                        foreach ($row in $GraphResponse.value) {
+                            if ($null -eq $row -or ($row -isnot [System.Collections.IDictionary] -and
+                                $row.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject])) {
+                                throw 'Invalid collection item.'
+                            }
+                        }
+                        $count = $GraphResponse.'@odata.count'
+                        if ($null -ne $count) {
+                            if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or
+                                ($null -ne $expectedCount -and $expectedCount -ne $count)) {
+                                throw 'Invalid collection count.'
+                            }
+                            $expectedCount = $count
+                        }
+                        $next = $GraphResponse.'@odata.nextLink'
+                        $uri = $null
+                        if ($null -ne $next -and ($next -isnot [string] -or -not [uri]::TryCreate($next, [UriKind]::Absolute, [ref]$uri) -or
+                            $uri.Scheme -ne 'https' -or $uri.Authority -ne $firstPage.Authority -or $uri.UserInfo -or
+                            $uri.Fragment -or $uri.AbsolutePath -ne $firstPage.AbsolutePath)) {
+                            throw 'Invalid collection continuation.'
+                        }
+                    }
 
                     # Mark request as successful
                     $RequestSucceeded = $true
@@ -431,13 +480,16 @@ function Invoke-MSGraphOperation {
                     # Handle error based on operation type
                     switch ($PSCmdlet.ParameterSetName) {
                         "GET" {
-                            # Output warning message for GET operations
-                            if ($HttpStatusCodeInteger -gt 0) {
-                                Write-Warning -Message "Graph request failed with status code '$($HttpStatusCodeInteger) ($($ExceptionItem.Exception.Response.StatusCode))'. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
+                            # Keep the original warning text. A caller preparing a write
+                            # must also be able to distinguish failure from an empty list.
+                            $failureMessage = if ($HttpStatusCodeInteger -gt 0) {
+                                "Graph request failed with status code '$($HttpStatusCodeInteger) ($($ExceptionItem.Exception.Response.StatusCode))'. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
                             }
                             else {
-                                Write-Warning -Message "Graph request failed. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
+                                "Graph request failed. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
                             }
+                            if ($RequireCompleteCollection) { throw $failureMessage }
+                            Write-Warning -Message $failureMessage
 
                             # Set graph response as handled and stop processing loop
                             $GraphResponseProcess = $false
@@ -456,6 +508,10 @@ function Invoke-MSGraphOperation {
             }
         }
         until ($GraphResponseProcess -eq $false)
+
+        if ($RequireCompleteCollection -and $null -ne $expectedCount -and $expectedCount -ne $GraphResponseList.Count) {
+            throw 'Incomplete collection response.'
+        }
 
         # Handle return value
         return $GraphResponseList

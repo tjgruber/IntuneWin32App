@@ -3,21 +3,28 @@ function Assert-GraphAssignment {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [object]$Assignment
+        [object]$Assignment,
+
+        [switch]$TargetOnly
     )
 
     $type = $Assignment.target.'@odata.type'
     $groupTypes = '#microsoft.graph.groupAssignmentTarget', '#microsoft.graph.exclusionGroupAssignmentTarget'
     $otherTypes = '#microsoft.graph.allDevicesAssignmentTarget', '#microsoft.graph.allLicensedUsersAssignmentTarget'
-    if ($Assignment.target -is [array] -or $type -isnot [string] -or $type -notin ($groupTypes + $otherTypes) -or
-        $Assignment.intent -isnot [string] -or $Assignment.intent -notin 'required', 'available', 'uninstall') {
-        throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Assignment without a valid target type and intent.')
+    if ($Assignment.target -is [array] -or $type -isnot [string] -or $type -notin ($groupTypes + $otherTypes)) {
+        throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Assignment without a valid target type.')
     }
     if ($type -in $groupTypes -and -not (Test-GraphResourceId -Id $Assignment.target.groupId)) {
         throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Group assignment without a valid group ID.')
     }
     if ($type -in $otherTypes -and $null -ne $Assignment.target.groupId) {
         throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Unexpected group ID on a non-group target.')
+    }
+
+    # Default removal matches by target only. Strict callers also need intent and filter data.
+    if ($TargetOnly) { return }
+    if ($Assignment.intent -isnot [string] -or $Assignment.intent -notin 'required', 'available', 'uninstall') {
+        throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Assignment without a valid intent.')
     }
 
     # A partially returned filter cannot establish the assignment's audience.

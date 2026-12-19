@@ -13,11 +13,12 @@ function Get-IntuneWin32AppDependency {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-08-31
-        Updated:     2023-09-04
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-08-31) Function created
         1.0.1 - (2023-09-04) Updated with Test-AccessToken function
+        1.0.2 - (2026-12-18) Return a single matching relationship on Windows PowerShell.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -42,24 +43,15 @@ function Get-IntuneWin32AppDependency {
             $Win32AppID = $Win32App.id
 
             try {
-                # Attempt to call Graph and retrieve dependency configuration for Win32 app
-                $Win32AppRelationsResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/relationships" -ErrorAction Stop
-
-                # Handle return value
-                if ($null -ne $Win32AppRelationsResponse -and $Win32AppRelationsResponse.Count -gt 0) {
-                    # Filter for dependency relationships
-                    $DependencyRelationships = $Win32AppRelationsResponse | Where-Object { $_.'@odata.type' -eq "#microsoft.graph.mobileAppDependency" }
-                    if ($null -ne $DependencyRelationships -and $DependencyRelationships.Count -gt 0) {
-                        Write-Verbose -Message "Found $(@($DependencyRelationships).Count) dependency relationship(s)"
-                        return $DependencyRelationships
-                    }
-                    else {
-                        Write-Verbose -Message "No dependency relationships found for Win32 app: $($Win32AppID)"
-                    }
+                $matchesByType = Get-GraphAppRelationship -AppID $Win32AppID -Type Dependency
+                if ($null -ne $matchesByType) {
+                    Write-Verbose -Message "Found $(@($matchesByType).Count) dependency relationship(s)"
+                    return $matchesByType
                 }
+                Write-Verbose -Message "No dependency relationships found for Win32 app: $($Win32AppID)"
             }
             catch [System.Exception] {
-                Write-Warning -Message "An error occurred while retrieving supersedence configuration for Win32 app: $($Win32AppID). Error message: $($_.Exception.Message)"
+                Write-Warning -Message "An error occurred while retrieving dependency configuration for Win32 app: $($Win32AppID). Error message: $($_.Exception.Message)"
             }
         }
         else {

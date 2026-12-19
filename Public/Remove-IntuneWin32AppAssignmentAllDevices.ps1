@@ -9,7 +9,7 @@ function Remove-IntuneWin32AppAssignmentAllDevices {
         assigned once across all intents, this function will find and remove whichever intent is currently configured.
 
     .PARAMETER DisplayName
-        Specify the display name for a Win32 application.
+        Specify a name or wildcard pattern that matches exactly one Win32 application.
 
     .PARAMETER ID
         Specify the ID for a Win32 application.
@@ -25,12 +25,13 @@ function Remove-IntuneWin32AppAssignmentAllDevices {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2025-12-07
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2025-12-07) Function created
         1.0.1 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
         1.0.2 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
+        1.0.3 - (2026-12-18) Handle single results and require a complete read and a unique app before removal.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -59,32 +60,10 @@ function Remove-IntuneWin32AppAssignmentAllDevices {
         }
     }
     Process {
-        switch ($PSCmdlet.ParameterSetName) {
-            "DisplayName" {
-                $MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps"
-                if ($MobileApps.Count -ge 1) {
-                    $Win32MobileApps = $MobileApps | Where-Object { $_.'@odata.type' -like "#microsoft.graph.win32LobApp" }
-                    if ($null -ne $Win32MobileApps -and ($StrictGraph -or $Win32MobileApps.Count -gt 0)) {
-                        $Win32App = $Win32MobileApps | Where-Object { $_.displayName -like $DisplayName }
-                        if ($null -ne $Win32App) {
-                            Write-Verbose -Message "Detected Win32 app with ID: $($Win32App.id)"
-                            $Win32AppID = $Win32App.id
-                        }
-                        else {
-                            Write-Verbose -Message "Query for Win32 apps returned empty a result, no apps matching the specified search criteria was found"
-                        }
-                    }
-                    else {
-                        Write-Verbose -Message "Query for Win32 apps returned empty a result, no apps matching type 'win32LobApp' was found in tenant"
-                    }
-                }
-                else {
-                    Write-Warning -Message "Query for mobileApps resources returned empty"
-                }
-            }
-            "ID" {
-                $Win32AppID = $ID
-            }
+        $Win32AppID = $ID
+        if ($PSCmdlet.ParameterSetName -eq 'DisplayName') {
+            $Win32AppID = Resolve-GraphWin32AppId -DisplayName $DisplayName
+            if (-not $Win32AppID) { return }
         }
 
         # Preserve legacy verbose output unless preview or confirmation is requested.
@@ -93,15 +72,12 @@ function Remove-IntuneWin32AppAssignmentAllDevices {
         if (-not([string]::IsNullOrEmpty($Win32AppID))) {
             try {
                 # Attempt to call Graph and retrieve all assignments for Win32 app
-                $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Collection -StrictGraph:$StrictGraph -ErrorAction Stop
-                if ($StrictGraph) {
-                    foreach ($item in $Win32AppAssignmentResponse) { Assert-GraphAssignment -Assignment $item }
-                }
-                if ($null -ne $Win32AppAssignmentResponse -and ($StrictGraph -or $Win32AppAssignmentResponse.Count -gt 0)) {
+                $Win32AppAssignmentResponse = @(Get-GraphAssignmentForRemoval -AppID $Win32AppID -StrictGraph:$StrictGraph)
+                if ($Win32AppAssignmentResponse.Count -gt 0) {
                     # Filter for 'All Devices' assignments only
-                    $AllDevicesAssignments = $Win32AppAssignmentResponse | Where-Object { $_.target.'@odata.type' -eq "#microsoft.graph.allDevicesAssignmentTarget" }
-                    
-                    if ($null -ne $AllDevicesAssignments -and ($StrictGraph -or $AllDevicesAssignments.Count -gt 0)) {
+                    $AllDevicesAssignments = @($Win32AppAssignmentResponse | Where-Object { $_.target.'@odata.type' -eq "#microsoft.graph.allDevicesAssignmentTarget" })
+
+                    if ($AllDevicesAssignments.Count -gt 0) {
                         Write-Verbose -Message "Found $($AllDevicesAssignments.Count) 'All Devices' assignment(s) for removal"
                         
                         # Process each 'All Devices' assignment for removal

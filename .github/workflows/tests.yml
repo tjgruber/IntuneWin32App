@@ -18,6 +18,9 @@ jobs:
           - os: windows-latest
             shell: powershell
             pester: '5.7.1'
+          - os: windows-latest
+            shell: powershell
+            pester: '6.3.0'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -48,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $files = @(Get-ChildItem -Path 'cases-*/cases.txt')
-          if ($files.Count -ne 7) { throw 'Missing test inventory.' }
+          if ($files.Count -ne 8) { throw 'Missing test inventory.' }
           $reference = Get-Content -LiteralPath $files[0].FullName
           foreach ($file in $files) {
               $actual = Get-Content -LiteralPath $file.FullName

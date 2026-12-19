@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Category lookups now work in a fresh Windows PowerShell session without loading System.Web. When adding or updating an app, every requested category must resolve to a unique ID before the first write.
+- Assignment removal checks all returned target types and group IDs before the first delete. A group ID on an all-users or all-devices target stops the operation.
+- Default writes now accept a successful response without a body. A missing collection response still prevents updates that require a complete list.
+- Fixed single-result category, relationship and removal lookups on Windows PowerShell, including lists filtered down to one match.
+- Dependency and supersedence changes preserve the other relationship type, stop on incomplete reads and honor `-WhatIf` and `-Confirm`.
+- Removing an app or its assignments by display name requires one matching Win32 app. Assignment removal stops before deleting anything if the initial assignment list is incomplete.
+
 - Fixed missing results on Windows PowerShell when `Get-IntuneWin32App` or `Get-IntuneWin32AppAssignment` finds just one app or assignment, including after filtering by display name.
 - Added per-call `-StrictGraph` handling for sign-in, app management and assignment commands. Failed reads terminate without returning partial results. Ambiguous Graph writes stop with `GraphWriteOutcomeUnknown`. GET service retries and throttling retries with a valid `Retry-After` remain available.
 - Added `-CreatedAppId` to capture a new app ID before subsequent operations finish.

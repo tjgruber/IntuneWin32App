@@ -13,13 +13,14 @@ function Remove-IntuneWin32AppDependency {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-08-31
-        Updated:     2024-03-07
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-08-31) Function created
         1.0.1 - (2023-09-04) Updated with Test-AccessToken function. Updated to remove dependency configuration and not include supersedence configuration
         1.0.2 - (2024-01-05) Fixed issue reported in #123, where the relationships table was not created correctly due a typo when creating an empty array
         1.0.3 - (2024-03-07) Fixed a bug where the function would not handle empty supersedence object correctly
+        1.0.4 - (2026-12-18) Keep existing supersedence relationships and stop on incomplete reads.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -43,23 +44,22 @@ function Remove-IntuneWin32AppDependency {
         if ($null -ne $Win32App) {
             $Win32AppID = $Win32App.id
 
-            # Check for existing supersedence relations for Win32 app, as these relationships should not be removed
-            $Supersedence = Get-IntuneWin32AppSupersedence -ID $Win32AppID
-
-            # Create relationships body - handle empty array case
-            if ($Supersedence) {
-                $Win32AppRelationshipsTable = @{
-                    "relationships" = @($Supersedence)
-                }
-                $Body = $Win32AppRelationshipsTable | ConvertTo-Json -Depth 10 -Compress
+            if (-not (Test-GraphResourceId -Id $Win32AppID) -or $Win32AppID -ne $ID) {
+                Write-Warning -Message 'Cannot update relationships without a matching app ID.'
+                return
             }
-            else {
-                # Manually construct JSON with empty array since ConvertTo-Json may convert @() to null
-                $Body = '{"relationships":[]}'
+            try {
+                $retained = @(Get-GraphAppRelationship -AppID $Win32AppID -Type Supersedence -ForUpdate)
+            }
+            catch {
+                Write-Warning -Message "Cannot preserve existing supersedence relationships. $($_.Exception.Message)"
+                return
             }
 
+            $Body = @{ relationships = $retained } | ConvertTo-Json -Depth 10 -Compress
             Write-Verbose -Message "Request body: $Body"
 
+            if (-not $PSCmdlet.ShouldProcess($Win32AppID, 'Remove dependency relationships')) { return }
             # Attempt to call Graph and remove dependency configuration for Win32 app
             Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/updateRelationships" -Body $Body
         }

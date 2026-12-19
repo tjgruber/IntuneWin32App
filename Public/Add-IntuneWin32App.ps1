@@ -40,7 +40,9 @@ function Add-IntuneWin32App {
         Specify whether to have the Win32 application featured in Company Portal or not.
 
     .PARAMETER CategoryName
-        Specify the name of either a single or an array of category names for the Win32 application.
+        Specify one or more category names. Each must resolve to a unique category
+        before the create request is sent. A failed lookup warns and stops the
+        operation, or throws with StrictGraph.
 
     .PARAMETER InstallCommandLine
         Specify the install command line for the Win32 application.
@@ -111,7 +113,7 @@ function Add-IntuneWin32App {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -134,6 +136,7 @@ function Add-IntuneWin32App {
         1.1.2 - (2024-12-19) Added logic to make Expand folder unique to avoid file access conflicts. (tjgruber)
         1.1.3 - (2026-12-16) Added early ID capture and opt-in strict Graph handling throughout app creation.
         1.1.4 - (2026-12-17) Check local upload requirements before strict creation and preserve the ID on subsequent errors.
+        1.1.5 - (2026-12-18) Resolve every category before sending the create request.
     #>
 
     [CmdletBinding(SupportsShouldProcess=$true, DefaultParameterSetName = "MSI")]
@@ -387,32 +390,14 @@ function Add-IntuneWin32App {
                     }
                 }
 
-                # Get category identifier if parameter is passed on the command line
-                if ($PSBoundParameters["CategoryName"]) {
-                    $CategoryList = New-Object -TypeName "System.Collections.ArrayList"
-                    foreach ($CategoryNameItem in $CategoryName) {
-                        # Ensure category exist by given name from parameter input
-                        Write-Verbose -Message "Querying for specified Category: $($CategoryNameItem)"
-                        $categoryFilter = if ($StrictGraph) {
-                            [uri]::EscapeDataString($CategoryNameItem.Replace("'", "''"))
-                        }
-                        else {
-                            [System.Web.HttpUtility]::UrlEncode($CategoryNameItem)
-                        }
-                        $Category = Invoke-MSGraphOperation @graphOptions -Get -Collection -Resource "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$categoryFilter'" -ErrorAction "Stop"
-                        if ($StrictGraph -and (@($Category).Count -ne 1 -or $Category.displayName -isnot [string] -or $Category.displayName -ne $CategoryNameItem)) {
-                            throw "Expected one Category matching '$CategoryNameItem'."
-                        }
-                        if ($null -ne $Category) {
-                            $PSObject = [PSCustomObject]@{
-                                id = $Category.id
-                                displayName = $Category.displayName
-                            }
-                            $CategoryList.Add($PSObject) | Out-Null
-                        }
-                        else {
-                            Write-Warning -Message "Could not find category with name '$($CategoryNameItem)' or provided name resulted in multiple matches which is not supported"
-                        }
+                if ($PSBoundParameters.ContainsKey('CategoryName')) {
+                    $categories = Get-GraphAppCategory -DisplayName $CategoryName -ForWrite -StrictGraph:$StrictGraph
+                    $CategoryList = New-Object -TypeName System.Collections.ArrayList
+                    foreach ($category in $categories) {
+                        $null = $CategoryList.Add([pscustomobject]@{
+                            id          = $category.id
+                            displayName = $category.displayName
+                        })
                     }
                 }
 

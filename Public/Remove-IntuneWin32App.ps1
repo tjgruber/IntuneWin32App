@@ -7,7 +7,7 @@ function Remove-IntuneWin32App {
         Remove an existing Win32 app.
 
     .PARAMETER DisplayName
-        Specify the display name for a Win32 application.
+        Specify a name or wildcard pattern that matches exactly one Win32 application.
 
     .PARAMETER ID
         Specify the ID for a Win32 application.
@@ -23,7 +23,7 @@ function Remove-IntuneWin32App {
         Author:      Nickolaj Andersen & Christof Van Geendertaelen
         Contact:     @NickolajA & @cvangeendert
         Created:     2021-04-02
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-04-02) Function created
@@ -31,11 +31,12 @@ function Remove-IntuneWin32App {
         1.0.2 - (2023-09-04) Updated with Test-AccessToken function
         1.0.3 - (2026-12-16) Add strict Graph handling for app removal by ID.
         1.0.4 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
+        1.0.5 - (2026-12-18) Require one unambiguous Win32 app when removing by name.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the display name for a Win32 application.")]
+        [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify a name or wildcard pattern that matches exactly one Win32 application.")]
         [ValidateNotNullOrEmpty()]
         [string]$DisplayName,
         
@@ -61,26 +62,8 @@ function Remove-IntuneWin32App {
     Process {
         switch ($PSCmdlet.ParameterSetName) {
             "DisplayName" {
-                $MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps"
-                if ($MobileApps.Count -ge 1) {
-                    $Win32MobileApps = $MobileApps | Where-Object { $_.'@odata.type' -like "#microsoft.graph.win32LobApp" }
-                    if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
-                        $Win32App = $Win32MobileApps | Where-Object { $_.displayName -like $DisplayName }
-                        if ($null -ne $Win32App) {
-                            Write-Verbose -Message "Detected Win32 app with ID: $($Win32App.id)"
-                            $Win32AppID = $Win32App.id
-                        }
-                        else {
-                            Write-Warning -Message "Query for Win32 apps returned empty a result, no apps matching the specified search criteria was found"
-                        }
-                    }
-                    else {
-                        Write-Warning -Message "Query for Win32 apps returned empty a result, no apps matching type 'win32LobApp' was found in tenant"
-                    }
-                }
-                else {
-                    Write-Warning -Message "Query for mobileApps resources returned empty"
-                }
+                $Win32AppID = Resolve-GraphWin32AppId -DisplayName $DisplayName
+                if (-not $Win32AppID) { return }
             }
             "ID" {
                 $Win32AppID = $ID

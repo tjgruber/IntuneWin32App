@@ -108,6 +108,16 @@ Your Entra ID app registration must have:
 
 **Note**: The module automatically requests `offline_access` scope to enable refresh token functionality for long-running sessions.
 
+## Categories
+
+Use the original category names with `-CategoryName`. The module escapes the names in Graph filters, including embedded apostrophes and literal plus signs. Before an app is created or updated, each distinct name must resolve to one matching category with a distinct ID. If a lookup fails, the default command warns and stops the entire operation, including unrelated changes in the same request. Strict calls throw. Check the available names with `Get-IntuneWin32AppCategory -List` before trying again.
+
+## Selecting apps and preserving relationships
+
+For removals, prefer the app ID. A display-name pattern must resolve to exactly one Win32 app. If the lookup is incomplete or ambiguous, the command warns and stops. Check the returned app IDs before trying again. Assignment removal checks all assignment IDs and targets before the first delete. A group target must have a valid group ID. All-users and all-devices targets cannot carry a group ID. An unknown target type stops removal.
+
+Adding or removing dependencies submits the updated set of dependencies together with the app's existing supersedence relationships. The same rule applies in reverse when changing supersedence. An incomplete relationship read stops the update. After a warning, verify the current relationships before retrying. The four relationship commands support `-WhatIf` and `-Confirm`. A preview reads the current data without submitting an update.
+
 ## Strict Graph requests
 
 Use `-StrictGraph` on each supported call that needs terminating errors and complete results. The option applies to that call and its nested Graph requests. It does not change the defaults for other calls in the session.

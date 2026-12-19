@@ -13,12 +13,13 @@ function Get-IntuneWin32AppSupersedence {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-04-02
-        Updated:     2023-09-04
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-04-02) Function created
         1.0.1 - (2021-08-31) Updated to use new authentication header
         1.0.2 - (2023-09-04) Updated with Test-AccessToken function
+        1.0.3 - (2026-12-18) Return a single matching relationship on Windows PowerShell.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -43,21 +44,12 @@ function Get-IntuneWin32AppSupersedence {
             $Win32AppID = $Win32App.id
 
             try {
-                # Attempt to call Graph and retrieve supersedence configuration for Win32 app
-                $Win32AppRelationsResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/relationships" -ErrorAction Stop
-
-                # Handle return value
-                if ($null -ne $Win32AppRelationsResponse -and $Win32AppRelationsResponse.Count -gt 0) {
-                    # Filter for supersedence relationships
-                    $SupersedenceRelationships = $Win32AppRelationsResponse | Where-Object { $_.'@odata.type' -eq "#microsoft.graph.mobileAppSupersedence" }
-                    if ($null -ne $SupersedenceRelationships -and $SupersedenceRelationships.Count -gt 0) {
-                        Write-Verbose -Message "Found $(@($SupersedenceRelationships).Count) supersedence relationship(s)"
-                        return $SupersedenceRelationships
-                    }
-                    else {
-                        Write-Verbose -Message "No supersedence relationships found for Win32 app: $($Win32AppID)"
-                    }
+                $matchesByType = Get-GraphAppRelationship -AppID $Win32AppID -Type Supersedence
+                if ($null -ne $matchesByType) {
+                    Write-Verbose -Message "Found $(@($matchesByType).Count) supersedence relationship(s)"
+                    return $matchesByType
                 }
+                Write-Verbose -Message "No supersedence relationships found for Win32 app: $($Win32AppID)"
             }
             catch [System.Exception] {
                 Write-Warning -Message "An error occurred while retrieving supersedence configuration for Win32 app: $($Win32AppID). Error message: $($_.Exception.Message)"
