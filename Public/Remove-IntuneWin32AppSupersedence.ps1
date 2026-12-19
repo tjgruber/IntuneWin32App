@@ -22,6 +22,7 @@ function Remove-IntuneWin32AppSupersedence {
         1.0.3 - (2024-01-05) Fixed issue reported in #123, where the relationships table was not created correctly due a typo when creating an empty array
         1.0.4 - (2024-03-07) Fixed a bug where the function would not handle empty dependencies correctly
         1.0.5 - (2026-12-18) Keep existing dependency relationships and stop on incomplete reads.
+        1.0.6 - (2026-12-18) Verify the Win32 app before updating relationships.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -41,14 +42,9 @@ function Remove-IntuneWin32AppSupersedence {
     Process {
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+        $Win32App = Get-GraphWin32App -ID $ID -ForWrite
         if ($null -ne $Win32App) {
-            $Win32AppID = $Win32App.id
-
-            if (-not (Test-GraphResourceId -Id $Win32AppID) -or $Win32AppID -ne $ID) {
-                Write-Warning -Message 'Cannot update relationships without a matching app ID.'
-                return
-            }
+            $Win32AppID = $ID
             try {
                 $retained = @(Get-GraphAppRelationship -AppID $Win32AppID -Type Dependency -ForUpdate)
             }

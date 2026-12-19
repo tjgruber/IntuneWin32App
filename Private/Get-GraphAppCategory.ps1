@@ -27,7 +27,13 @@ function Get-GraphAppCategory {
             StrictGraph               = $StrictGraph
             ErrorAction               = 'Stop'
         }
-        $rows = @(Invoke-MSGraphOperation -Get @request)
+        try {
+            $rows = @(Invoke-MSGraphOperation -Get @request)
+        }
+        catch {
+            if ($StrictGraph -or -not $ForWrite) { throw }
+            throw "Category lookup ended before every name was resolved. $($_.Exception.Message)"
+        }
         if ($ForWrite) {
             if ($rows.Count -ne 1 -or $rows[0].displayName -isnot [string] -or $rows[0].displayName -ne $name -or
                 -not (Test-GraphResourceId -Id $rows[0].id) -or -not $ids.Add($rows[0].id)) {
@@ -36,8 +42,7 @@ function Get-GraphAppCategory {
         }
         $rows
     }
-    # A legacy authentication failure can break out of the loop before
-    # returning a page. Do not return the categories collected before it.
+    # Never return a subset if a lookup exits the loop early.
     if ($ForWrite -and $names.Count -ne $ids.Count) {
         throw 'Category lookup ended before every name was resolved.'
     }

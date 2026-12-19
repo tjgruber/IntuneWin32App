@@ -63,7 +63,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-20
-        Updated:     2026-12-17
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-09-20) Function created
@@ -73,6 +73,7 @@ function Add-IntuneWin32AppAssignmentAllUsers {
         1.0.4 - (2026-01-18) Added AutoUpdateSupersededApps parameter for automatic supersedence updates
         1.0.5 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
         1.0.6 - (2026-12-17) Validate strict assignment settings and device-local times before writing.
+        1.0.7 - (2026-12-18) Verify the app identity and complete assignment list before adding an assignment.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -248,9 +249,9 @@ function Add-IntuneWin32AppAssignmentAllUsers {
 
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
+        $Win32App = Get-GraphWin32App -ID $ID -ForWrite -StrictGraph:$StrictGraph
         if ($null -ne $Win32App) {
-            $Win32AppID = $Win32App.id
+            $Win32AppID = $ID
 
             # Construct target assignment body
             $TargetAssignment = @{
@@ -354,9 +355,6 @@ function Add-IntuneWin32AppAssignmentAllUsers {
                     Write-Warning -Message "An error occurred while creating a Win32 app assignment: $($TargetFilePath). Error message: $($_.Exception.Message)"
                 }
             }
-        }
-        else {
-            Write-Warning -Message "Query for Win32 app returned an empty result, no apps matching the specified search criteria with ID '$($ID)' was found"
         }
     }
 }

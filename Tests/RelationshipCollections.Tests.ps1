@@ -121,6 +121,8 @@ Describe '<Verb> <Kind> relationships' -ForEach @(
 
     It 'does not submit an update after <Problem>' -ForEach @(
         @{ Problem = 'a different app ID' }
+        @{ Problem = 'a different app type' }
+        @{ Problem = 'one app in a collection' }
         @{ Problem = 'a denied first page' }
         @{ Problem = 'a denied continuation' }
         @{ Problem = 'a malformed response' }
@@ -135,6 +137,8 @@ Describe '<Verb> <Kind> relationships' -ForEach @(
         @{ Problem = 'a repeated link' }
     ) {
         if ($Problem -eq 'a different app ID') { $app.id = 'different' }
+        if ($Problem -eq 'a different app type') { $app | Add-Member -NotePropertyName '@odata.type' -NotePropertyValue '#microsoft.graph.iosLobApp' }
+        if ($Problem -eq 'one app in a collection') { $app = [pscustomobject]@{ value = @($app) } }
         $graph.Responses.Enqueue($app)
         switch ($Problem) {
             'a denied first page' { $graph.Responses.Enqueue((New-GraphTestFailure -Status 403)) }

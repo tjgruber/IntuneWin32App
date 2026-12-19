@@ -29,11 +29,12 @@ function Test-IntuneWin32AppAssignment {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-21
-        Updated:     2026-12-16
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-09-21) Function created
         1.0.1 - (2026-12-16) Added opt-in duplicate checks on expanded Graph results.
+        1.0.2 - (2026-12-18) Require a complete assignment list before allowing a new assignment.
     #>
 
     [CmdletBinding()]
@@ -68,13 +69,7 @@ function Test-IntuneWin32AppAssignment {
 
         try {
             Write-Verbose -Message "Retrieving any existing Win32 app assignments to validate existing assignments for duplicate resources"
-            $requestParams = @{
-                APIVersion  = 'Beta'
-                Resource    = "deviceAppManagement/mobileApps/$ID/assignments"
-                StrictGraph = $StrictGraph
-                ErrorAction = 'Stop'
-            }
-            $Win32AppAssignments = Invoke-MSGraphOperation -Get -Collection @requestParams
+            $Win32AppAssignments = Get-GraphAssignmentForWrite -AppID $ID -StrictGraph:$StrictGraph
             if ($StrictGraph) {
                 if (-not $Target -or -not $Intent) {
                     throw 'Strict duplicate checks require a target and intent.'
@@ -93,7 +88,6 @@ function Test-IntuneWin32AppAssignment {
 
                 # Invoke-MSGraphOperation already expands each page into assignment objects.
                 foreach ($assignment in $Win32AppAssignments) {
-                    Assert-GraphAssignment -Assignment $assignment
                     if ($assignment.target.'@odata.type' -ne $TargetType -or $assignment.intent -ne $Intent) { continue }
                     if ($Target -eq 'Group' -and $assignment.target.groupId -ne $GroupID) { continue }
 
@@ -154,7 +148,9 @@ function Test-IntuneWin32AppAssignment {
         }
         catch [System.Exception] {
             if ($StrictGraph) { throw }
-            Write-Warning -Message "Failed to validate if Win32 app already has an existing assignment target type of '$($Target)'"
+            # Callers only submit a POST on an explicit false result.
+            Write-Warning -Message $_.Exception.Message
+            return
         }
     }
 }

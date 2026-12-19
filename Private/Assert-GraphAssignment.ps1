@@ -21,7 +21,7 @@ function Assert-GraphAssignment {
         throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Unexpected group ID on a non-group target.')
     }
 
-    # Default removal matches by target only. Strict callers also need intent and filter data.
+    # Default assignment changes check target identity. Strict callers also need intent and filter data.
     if ($TargetOnly) { return }
     if ($Assignment.intent -isnot [string] -or $Assignment.intent -notin 'required', 'available', 'uninstall') {
         throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Assignment without a valid intent.')

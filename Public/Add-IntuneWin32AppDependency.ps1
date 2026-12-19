@@ -23,6 +23,7 @@ function Add-IntuneWin32AppDependency {
         1.0.1 - (2023-09-04) Fixed adding a dependency to not overwrite existing supersedence rules, reported in PR #105 (thank you pvorselaars). Updated with Test-AccessToken function
         1.0.2 - (2024-01-05) Fixed a object property construction issue when creating the relationships table #122
         1.0.3 - (2026-12-18) Keep existing supersedence relationships and stop on incomplete reads.
+        1.0.4 - (2026-12-18) Verify the Win32 app before updating relationships.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -51,14 +52,9 @@ function Add-IntuneWin32AppDependency {
     Process {
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+        $Win32App = Get-GraphWin32App -ID $ID -ForWrite
         if ($null -ne $Win32App) {
-            $Win32AppID = $Win32App.id
-
-            if (-not (Test-GraphResourceId -Id $Win32AppID) -or $Win32AppID -ne $ID) {
-                Write-Warning -Message 'Cannot update relationships without a matching app ID.'
-                return
-            }
+            $Win32AppID = $ID
             try {
                 $retained = @(Get-GraphAppRelationship -AppID $Win32AppID -Type Supersedence -ForUpdate)
             }

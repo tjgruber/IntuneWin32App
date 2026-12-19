@@ -98,6 +98,7 @@ function Set-IntuneWin32App {
         1.0.6 - (2026-12-17) Honor explicit false settings and stop strict authentication failures.
         1.0.7 - (2026-12-18) Recognize a single category on Windows PowerShell.
         1.0.8 - (2026-12-18) Resolve every category before sending the update request.
+        1.0.9 - (2026-12-18) Verify the app identity before updating it.
     #>
 
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -215,9 +216,9 @@ function Set-IntuneWin32App {
     Process {
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
+        $Win32App = Get-GraphWin32App -ID $ID -ForWrite -StrictGraph:$StrictGraph
         if ($null -ne $Win32App) {
-            $Win32AppID = $Win32App.id
+            $Win32AppID = $ID
 
             # Construct required part of request body for PATCH operation
             $Win32AppBody = @{

@@ -114,6 +114,10 @@ Use the original category names with `-CategoryName`. The module escapes the nam
 
 ## Selecting apps and preserving relationships
 
+Before updating app properties, replacing a package, changing relationships or adding an assignment, the module checks that Graph returned one app with the requested ID. A different app type, an empty response or a collection stops the operation. An omitted type is accepted for compatibility. The write uses the ID you supplied.
+
+Adding an assignment requires a complete list of existing assignments with distinct IDs and recognizable targets. A valid empty list allows the add. A failed or incomplete read stops it. Default calls warn and return. Calls with `-StrictGraph` throw. Default duplicate detection is unchanged. Use `-StrictGraph` to check existing assignments by target and intent across pages.
+
 For removals, prefer the app ID. A display-name pattern must resolve to exactly one Win32 app. If the lookup is incomplete or ambiguous, the command warns and stops. Check the returned app IDs before trying again. Assignment removal checks all assignment IDs and targets before the first delete. A group target must have a valid group ID. All-users and all-devices targets cannot carry a group ID. An unknown target type stops removal.
 
 Adding or removing dependencies submits the updated set of dependencies together with the app's existing supersedence relationships. The same rule applies in reverse when changing supersedence. An incomplete relationship read stops the update. After a warning, verify the current relationships before retrying. The four relationship commands support `-WhatIf` and `-Confirm`. A preview reads the current data without submitting an update.

@@ -44,8 +44,12 @@ function Invoke-MSGraphOperation {
         Stop if a collection read fails or is incomplete. Used before writes that depend
         on the entire list. Other default reads keep their existing warning behavior.
 
+    .PARAMETER RequireSingleResource
+        Require one matching resource before a write. Reject collection envelopes
+        and continuations before default paging can expand them.
+
     .PARAMETER ExpectedId
-        In strict mode, require a single response with this resource ID.
+        Expected resource ID for strict reads or RequireSingleResource.
 
     .PARAMETER RequireId
         In strict mode, treat a create response without an ID as an unknown outcome.
@@ -71,6 +75,7 @@ function Invoke-MSGraphOperation {
         1.0.9 - (2026-12-17) Check strict HTTP status and limit retries and paging across an operation.
         1.0.10 - (2026-12-18) Allow callers to require complete collections before changing existing resources.
         1.0.11 - (2026-12-18) Accept a null response after a successful default write.
+        1.0.12 - (2026-12-18) Verify single resources before writes and stop required reads on authentication failure.
     #>
 
     param(
@@ -130,6 +135,9 @@ function Invoke-MSGraphOperation {
         [switch]$RequireCompleteCollection,
 
         [Parameter(ParameterSetName = 'GET')]
+        [switch]$RequireSingleResource,
+
+        [Parameter(ParameterSetName = 'GET')]
         [string]$ExpectedId,
 
         [Parameter(ParameterSetName = 'POST')]
@@ -139,14 +147,21 @@ function Invoke-MSGraphOperation {
         if ($StrictGraph) {
             $ErrorActionPreference = 'Stop'
             $null = Test-AuthenticationState -StrictGraph
-            if ($PSBoundParameters.ContainsKey('ExpectedId') -and -not (Test-GraphResourceId -Id $ExpectedId)) {
-                throw 'Expected one valid Graph resource ID.'
-            }
         }
+        if (($RequireSingleResource -or ($StrictGraph -and $PSBoundParameters.ContainsKey('ExpectedId'))) -and
+            -not (Test-GraphResourceId -Id $ExpectedId)) {
+            throw 'Expected one valid Graph resource ID.'
+        }
+        # A legacy break can exit a calling loop. A prerequisite read must
+        # explicitly report failure, even if a later request could succeed.
+        $requiredRead = $RequireSingleResource -or $RequireCompleteCollection
 
         # Check if authentication header exists
         if ($Global:AuthenticationHeader -eq $null) {
-            Write-Warning -Message "Unable to find authentication header, use Connect-MSIntuneGraph function before running this function"; break
+            $message = 'Unable to find authentication header, use Connect-MSIntuneGraph function before running this function'
+            if ($requiredRead) { throw $message }
+            Write-Warning -Message $message
+            break
         }
 
         # Check if access token needs refresh
@@ -190,13 +205,16 @@ function Invoke-MSGraphOperation {
                         Clear-Variable -Name AuthenticationHeader -Scope Global -ErrorAction SilentlyContinue
                         throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed)
                     }
+                    if ($requiredRead) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
                     Write-Warning -Message "Silent token refresh failed: $($_). Please re-authenticate using Connect-MSIntuneGraph"
                     break
                 }
             }
             else {
                 if ($StrictGraph) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
-                Write-Warning -Message "Access token has expired and no refresh token is available. Please re-authenticate using Connect-MSIntuneGraph"
+                $message = 'Access token has expired and no refresh token is available. Please re-authenticate using Connect-MSIntuneGraph'
+                if ($requiredRead) { throw $message }
+                Write-Warning -Message $message
                 break
             }
         }
@@ -256,6 +274,15 @@ function Invoke-MSGraphOperation {
                     # A successful write can return no body. There is no object
                     # to inspect for paging, and the write has already run.
                     if ($null -eq $GraphResponse -and $PSCmdlet.ParameterSetName -ne 'GET') { return }
+
+                    if ($RequireSingleResource) {
+                        if ($GraphResponse -is [array] -or $null -ne $GraphResponse.error -or
+                            $null -ne $GraphResponse.value -or $null -ne $GraphResponse.'@odata.nextLink' -or
+                            -not (Test-GraphResourceId -Id $GraphResponse.id) -or $GraphResponse.id -ne $ExpectedId) {
+                            throw 'Expected one matching resource.'
+                        }
+                        return $GraphResponse
+                    }
 
                     if ($RequireCompleteCollection) {
                         if ($GraphResponse -is [array] -or $null -ne $GraphResponse.error -or $GraphResponse.value -isnot [array]) {
@@ -488,7 +515,7 @@ function Invoke-MSGraphOperation {
                             else {
                                 "Graph request failed. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
                             }
-                            if ($RequireCompleteCollection) { throw $failureMessage }
+                            if ($requiredRead) { throw $failureMessage }
                             Write-Warning -Message $failureMessage
 
                             # Set graph response as handled and stop processing loop

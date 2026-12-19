@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- App updates, package replacement, relationship changes and assignment additions now verify the requested app ID and reject conflicting app types before writing.
+- Assignment additions stop if an existing assignment list is incomplete or contains invalid IDs or targets. A valid empty list still allows an assignment.
 - Category lookups now work in a fresh Windows PowerShell session without loading System.Web. When adding or updating an app, every requested category must resolve to a unique ID before the first write.
 - Assignment removal checks all returned target types and group IDs before the first delete. A group ID on an all-users or all-devices target stops the operation.
 - Default writes now accept a successful response without a body. A missing collection response still prevents updates that require a complete list.
