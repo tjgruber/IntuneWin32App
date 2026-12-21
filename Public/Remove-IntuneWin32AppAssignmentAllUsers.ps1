@@ -9,20 +9,31 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
         assigned once across all intents, this function will find and remove whichever intent is currently configured.
 
     .PARAMETER DisplayName
-        Specify the display name for a Win32 application.
+        Specify a name or wildcard pattern that matches exactly one Win32 application.
 
     .PARAMETER ID
         Specify the ID for a Win32 application.
+
+    .PARAMETER StrictGraph
+        Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
+        For strict removal specify the app by ID.
+
+    .EXAMPLE
+        Remove-IntuneWin32AppAssignmentAllUsers -ID $appId -StrictGraph -WhatIf
 
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2025-12-07
-        Updated:     2025-12-07
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2025-12-07) Function created
+        1.0.1 - (2026-12-16) Add opt-in strict Graph handling and assignment validation.
+        1.0.2 - (2026-12-17) Stop before validation and authentication errors can fall through to a request.
+        1.0.3 - (2026-12-18) Handle single results and require a complete read and a unique app before removal.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the display name for a Win32 application.")]
@@ -31,54 +42,41 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
 
         [parameter(Mandatory = $true, ParameterSetName = "ID", HelpMessage = "Specify the ID for a Win32 application.")]
         [ValidateNotNullOrEmpty()]
-        [string]$ID      
+        [string]$ID,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
+        if ($StrictGraph -and ($PSCmdlet.ParameterSetName -ne 'ID' -or -not (Test-GraphResourceId -Id $ID))) {
+            throw 'Strict removal requires one valid app ID.'
+        }
     }
     Process {
-        switch ($PSCmdlet.ParameterSetName) {
-            "DisplayName" {
-                $MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps"
-                if ($MobileApps.Count -ge 1) {
-                    $Win32MobileApps = $MobileApps | Where-Object { $_.'@odata.type' -like "#microsoft.graph.win32LobApp" }
-                    if ($Win32MobileApps -ne $null) {
-                        $Win32App = $Win32MobileApps | Where-Object { $_.displayName -like $DisplayName }
-                        if ($Win32App -ne $null) {
-                            Write-Verbose -Message "Detected Win32 app with ID: $($Win32App.id)"
-                            $Win32AppID = $Win32App.id
-                        }
-                        else {
-                            Write-Verbose -Message "Query for Win32 apps returned empty a result, no apps matching the specified search criteria was found"
-                        }
-                    }
-                    else {
-                        Write-Verbose -Message "Query for Win32 apps returned empty a result, no apps matching type 'win32LobApp' was found in tenant"
-                    }
-                }
-                else {
-                    Write-Warning -Message "Query for mobileApps resources returned empty"
-                }
-            }
-            "ID" {
-                $Win32AppID = $ID
-            }
+        $Win32AppID = $ID
+        if ($PSCmdlet.ParameterSetName -eq 'DisplayName') {
+            $Win32AppID = Resolve-GraphWin32AppId -DisplayName $DisplayName
+            if (-not $Win32AppID) { return }
         }
 
+        # Preserve legacy verbose output unless preview or confirmation is requested.
+        $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+        if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, "Remove All Users assignments")) { return }
         if (-not([string]::IsNullOrEmpty($Win32AppID))) {
             try {
                 # Attempt to call Graph and retrieve all assignments for Win32 app
-                $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -ErrorAction Stop
-                if ($null -ne $Win32AppAssignmentResponse -and $Win32AppAssignmentResponse.Count -gt 0) {
+                $Win32AppAssignmentResponse = @(Get-GraphAssignmentForRemoval -AppID $Win32AppID -StrictGraph:$StrictGraph)
+                if ($Win32AppAssignmentResponse.Count -gt 0) {
                     # Filter for 'All Users' assignments only
-                    $AllUsersAssignments = $Win32AppAssignmentResponse | Where-Object { $_.target.'@odata.type' -eq "#microsoft.graph.allLicensedUsersAssignmentTarget" }
-                    
+                    $AllUsersAssignments = @($Win32AppAssignmentResponse | Where-Object { $_.target.'@odata.type' -eq "#microsoft.graph.allLicensedUsersAssignmentTarget" })
+
                     if ($AllUsersAssignments.Count -gt 0) {
                         Write-Verbose -Message "Found $($AllUsersAssignments.Count) 'All Users' assignment(s) for removal"
                         
@@ -90,10 +88,11 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
                             
                             try {
                                 # Remove current 'All Users' assignment
-                                $Win32AppAssignmentRemoveResponse = Invoke-MSGraphOperation -Delete -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments/$($Assignment.id)" -ErrorAction Stop
+                                $null = Invoke-MSGraphOperation -Delete -StrictGraph:$StrictGraph -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments/$($Assignment.id)" -ErrorAction Stop
                                 Write-Verbose -Message "Successfully removed 'All Users' assignment with intent '$($AssignmentIntent)' and ID: $($Assignment.id)"
                             }
                             catch [System.Exception] {
+                                if ($StrictGraph) { throw }
                                 Write-Warning -Message "An error occurred while removing 'All Users' assignment with intent '$($AssignmentIntent)' and ID '$($Assignment.id)'. Error message: $($_.Exception.Message)"
                             }
                         }
@@ -107,6 +106,7 @@ function Remove-IntuneWin32AppAssignmentAllUsers {
                 }
             }
             catch [System.Exception] {
+                if ($StrictGraph) { throw }
                 Write-Warning -Message "An error occurred while retrieving Win32 app assignments for app with ID: $($Win32AppID). Error message: $($_.Exception.Message)"
             }
         }

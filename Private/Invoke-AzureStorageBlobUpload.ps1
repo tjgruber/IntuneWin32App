@@ -9,11 +9,14 @@ function Invoke-AzureStorageBlobUpload {
         This is a modified function that was originally developed by Dave Falkus and is available here:
         https://github.com/microsoftgraph/powershell-intune-samples/blob/master/LOB_Application/Win32_Application_Add.ps1
 
+    .PARAMETER StrictGraph
+        Stop on failed or incomplete Graph requests and prevent automatic retries of ambiguous writes.
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2026-02-04
+        Updated:     2026-12-17
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -23,7 +26,10 @@ function Invoke-AzureStorageBlobUpload {
         1.0.5 - (2024-06-04) Added retry logic for chunk uploads and finalization steps to enhance reliability (@tjgruber)
         1.0.6 - (2024-11-15) Refactor date handling for token to fix locale-specific parsing issues (@tjgruber)
         1.0.7 - (2026-02-04) Fixed invariant culture parsing issue in DateTimeOffset conversion (@tjgruber)
+        1.0.8 - (2026-12-16) Propagate strict Graph renewal errors and keep storage responses off the strict output stream.
+        1.0.9 - (2026-12-17) Read the upload size by literal file path.
     #>
+
     param(
         [parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
@@ -35,9 +41,12 @@ function Invoke-AzureStorageBlobUpload {
 
         [parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
-        [string]$Resource
+        [string]$Resource,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
-    $ChunkSizeInBytes = 1024l * 1024l * 6l;
+    $ChunkSizeInBytes = [long]6MB
 
     # Allow time for SAS token propagation in Azure Storage backend
     Write-Verbose -Message "Waiting for Azure Storage SAS token propagation"
@@ -47,86 +56,85 @@ function Invoke-AzureStorageBlobUpload {
     $SASRenewalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
     # Find the file size and open the file
-    $FileSize = (Get-Item -Path $FilePath).Length
+    $FileSize = (Get-Item -LiteralPath $FilePath).Length
     $ChunkCount = [System.Math]::Ceiling($FileSize / $ChunkSizeInBytes)
     $BinaryReader = New-Object -TypeName System.IO.BinaryReader([System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite))
-    $Position = $BinaryReader.BaseStream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    try {
+        $null = $BinaryReader.BaseStream.Seek(0, [System.IO.SeekOrigin]::Begin)
 
-    # Upload each chunk and check whether a SAS URI renewal is required after each chunk is uploaded and renew if needed
-    $ChunkIDs = @()
-    for ($Chunk = 0; $Chunk -lt $ChunkCount; $Chunk++) {
-        Write-Verbose -Message "SAS Uri renewal timer has elapsed for: $($SASRenewalTimer.Elapsed.Minutes) minute $($SASRenewalTimer.Elapsed.Seconds) seconds"
+        # Upload each chunk and check whether a SAS URI renewal is required after each chunk is uploaded and renew if needed
+        $ChunkIDs = @()
+        for ($Chunk = 0; $Chunk -lt $ChunkCount; $Chunk++) {
+            Write-Verbose -Message "SAS Uri renewal timer has elapsed for: $($SASRenewalTimer.Elapsed.Minutes) minute $($SASRenewalTimer.Elapsed.Seconds) seconds"
 
-        # Convert ExpiresOn to DateTimeOffset in UTC
-        $ExpiresOnUTC = [DateTimeOffset]::Parse(
-            $Global:AccessToken.ExpiresOn.ToString([System.Globalization.CultureInfo]::InvariantCulture),
-            [System.Globalization.CultureInfo]::InvariantCulture,
-            [System.Globalization.DateTimeStyles]::AssumeUniversal
-            ).ToUniversalTime()
-
-        # Get the current UTC time as DateTimeOffset
-        $UTCDateTime = [DateTimeOffset]::UtcNow
-
-        # Calculate the TimeSpan between expiration and current time
-        $TimeSpan = $ExpiresOnUTC - $UTCDateTime
-
-        # Calculate the token expiration time in minutes
-        $TokenExpireMinutes = [System.Math]::Round($TimeSpan.TotalMinutes)
-
-        # Determine if refresh of access token is required when expiration count is less than or equal to minimum age
-        if ($TokenExpireMinutes -le 10) {
-            Write-Verbose -Message "Existing token found but is soon about to expire, refreshing token"
-            Connect-MSIntuneGraph -TenantID $Global:AccessTokenTenantID -Refresh
-        }
-
-        # Convert and calculate required chunk elements for content upload
-        $ChunkID = [System.Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($Chunk.ToString("0000")))
-        $ChunkIDs += $ChunkID
-        $Start = $Chunk * $ChunkSizeInBytes
-        $Length = [System.Math]::Min($ChunkSizeInBytes, $FileSize - $Start)
-        $Bytes = $BinaryReader.ReadBytes($Length)
-
-        # Increment chunk to get the current chunk
-        $CurrentChunk = $Chunk + 1
-
-        Write-Progress -Activity "Uploading file to Azure Storage blob" -Status "Uploading chunk $($CurrentChunk) of $($ChunkCount)" -PercentComplete ($CurrentChunk / $ChunkCount * 100)
-        Write-Verbose -Message "Uploading file to Azure Storage blob, processing chunk '$($CurrentChunk)' of '$($ChunkCount)'"
-
-        $UploadSuccess = $false
-        $RetryCount = 8
-        $RetryDelayRange = @{ Min = 7; Max = 30 }
-        for ($i = 0; $i -lt $RetryCount; $i++) {
-            try {
-                $UploadResponse = Invoke-AzureStorageBlobUploadChunk -StorageUri $StorageUri -ChunkID $ChunkID -Bytes $Bytes
-                $UploadSuccess = $true
-                break
-            } catch {
-                $RetryDelay = Get-Random -Minimum $RetryDelayRange.Min -Maximum $RetryDelayRange.Max
-                Write-Warning "Failed to upload chunk [$($CurrentChunk)] of [$($ChunkCount)]. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds. Error: $_"
-                Start-Sleep -Seconds $RetryDelay
-                Write-Warning "Retrying upload of chunk [$($CurrentChunk)] of [$($ChunkCount)]"
-            }
-        }
-
-        if (-not $UploadSuccess) {
-            Write-Error "Failed to upload chunk after [$RetryCount] attempts. Aborting upload."
-            return
-        }
-
-        if (($CurrentChunk -lt $ChunkCount) -and ($SASRenewalTimer.ElapsedMilliseconds -ge 450000)) {
-            Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
-            try {
-                $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource
-                if ($null -ne $RenewedSASUri) {
-                    $StorageUri = $RenewedSASUri
-                    $SASRenewalTimer.Restart()
-                } else {
-                    Write-Warning "SAS Uri renewal failed, continuing with existing Uri"
+            # Strict Graph requests handle token refresh silently. A blob PUT uses
+            # its SAS URI and does not require a new interactive Graph sign-in.
+            if (-not $StrictGraph) {
+                $expiresOnUTC = [DateTimeOffset]::Parse(
+                    $Global:AccessToken.ExpiresOn.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [System.Globalization.DateTimeStyles]::AssumeUniversal
+                ).ToUniversalTime()
+                $tokenExpireMinutes = [System.Math]::Round(($expiresOnUTC - [DateTimeOffset]::UtcNow).TotalMinutes)
+                if ($tokenExpireMinutes -le 10) {
+                    Write-Verbose -Message "Existing token found but is soon about to expire, refreshing token"
+                    Connect-MSIntuneGraph -TenantID $Global:AccessTokenTenantID -Refresh
                 }
-            } catch {
-                Write-Warning "SAS Uri renewal attempt failed with error: $_. Continuing with existing Uri."
+            }
+
+            # Convert and calculate required chunk elements for content upload
+            $ChunkID = [System.Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($Chunk.ToString("0000")))
+            $ChunkIDs += $ChunkID
+            $Start = $Chunk * $ChunkSizeInBytes
+            $Length = [System.Math]::Min($ChunkSizeInBytes, $FileSize - $Start)
+            $Bytes = $BinaryReader.ReadBytes($Length)
+
+            # Increment chunk to get the current chunk
+            $CurrentChunk = $Chunk + 1
+
+            Write-Progress -Activity "Uploading file to Azure Storage blob" -Status "Uploading chunk $($CurrentChunk) of $($ChunkCount)" -PercentComplete ($CurrentChunk / $ChunkCount * 100)
+            Write-Verbose -Message "Uploading file to Azure Storage blob, processing chunk '$($CurrentChunk)' of '$($ChunkCount)'"
+
+            $UploadSuccess = $false
+            $RetryCount = 8
+            $RetryDelayRange = @{ Min = 7; Max = 30 }
+            for ($i = 0; $i -lt $RetryCount; $i++) {
+                try {
+                    $null = Invoke-AzureStorageBlobUploadChunk -StorageUri $StorageUri -ChunkID $ChunkID -Bytes $Bytes
+                    $UploadSuccess = $true
+                    break
+                } catch {
+                    $RetryDelay = Get-Random -Minimum $RetryDelayRange.Min -Maximum $RetryDelayRange.Max
+                    Write-Warning "Failed to upload chunk [$($CurrentChunk)] of [$($ChunkCount)]. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds. Error: $_"
+                    Start-Sleep -Seconds $RetryDelay
+                    Write-Warning "Retrying upload of chunk [$($CurrentChunk)] of [$($ChunkCount)]"
+                }
+            }
+
+            if (-not $UploadSuccess) {
+                Write-Error "Failed to upload chunk after [$RetryCount] attempts. Aborting upload."
+                return
+            }
+
+            if (($CurrentChunk -lt $ChunkCount) -and ($SASRenewalTimer.ElapsedMilliseconds -ge 450000)) {
+                Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
+                try {
+                    $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -StrictGraph:$StrictGraph
+                    if ($null -ne $RenewedSASUri) {
+                        $StorageUri = $RenewedSASUri
+                        $SASRenewalTimer.Restart()
+                    } else {
+                        Write-Warning "SAS Uri renewal failed, continuing with existing Uri"
+                    }
+                } catch {
+                    if ($StrictGraph) { throw }
+                    Write-Warning "SAS Uri renewal attempt failed with error: $_. Continuing with existing Uri."
+                }
             }
         }
+    }
+    finally {
+        $BinaryReader.Dispose()
     }
 
     # Stop timer
@@ -141,7 +149,12 @@ function Invoke-AzureStorageBlobUpload {
     $RetryDelayRange = @{ Min = 7; Max = 30 }
     for ($i = 0; $i -lt $RetryCount; $i++) {
         try {
-            Invoke-AzureStorageBlobUploadFinalize -StorageUri $StorageUri -ChunkID $ChunkIDs
+            if ($StrictGraph) {
+                $null = Invoke-AzureStorageBlobUploadFinalize -StorageUri $StorageUri -ChunkID $ChunkIDs
+            }
+            else {
+                Invoke-AzureStorageBlobUploadFinalize -StorageUri $StorageUri -ChunkID $ChunkIDs
+            }
             $FinalizeSuccess = $true
             break
         } catch {
@@ -155,8 +168,4 @@ function Invoke-AzureStorageBlobUpload {
         Write-Error "Failed to finalize upload after [$RetryCount] attempts. Aborting upload."
         return
     }
-
-    # Close and dispose binary reader object
-    $BinaryReader.Close()
-    $BinaryReader.Dispose()
 }

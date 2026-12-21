@@ -34,11 +34,31 @@ function Invoke-MSGraphOperation {
     .PARAMETER ContentType
         Specify the content type for the graph request.
         
+    .PARAMETER StrictGraph
+        Throw on failed authentication or incomplete reads. Only retry writes after an explicit throttling refusal.
+
+    .PARAMETER Collection
+        In strict mode, require a collection envelope, including on the first page.
+
+    .PARAMETER RequireCompleteCollection
+        Stop if a collection read fails or is incomplete. Used before writes that depend
+        on the entire list. Other default reads keep their existing warning behavior.
+
+    .PARAMETER RequireSingleResource
+        Require one matching resource before a write. Reject collection envelopes
+        and continuations before default paging can expand them.
+
+    .PARAMETER ExpectedId
+        Expected resource ID for strict reads or RequireSingleResource.
+
+    .PARAMETER RequireId
+        In strict mode, treat a create response without an ID as an unknown outcome.
+
     .NOTES
         Author:      Nickolaj Andersen & Jan Ketil Skanke
         Contact:     @JankeSkanke @NickolajA
         Created:     2020-10-11
-        Updated:     2026-01-18
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-10-11) Function created
@@ -51,7 +71,13 @@ function Invoke-MSGraphOperation {
         1.0.6 - (2026-01-04) Implemented automatic token refresh using Update-AccessTokenFromRefreshToken when token expires.
                              Supports up to 10 retry attempts with intelligent delay calculation based on Graph API throttling responses.
         1.0.7 - (2026-01-18) Fixed Issue #208: Ensured offline_access scope is included in automatic token refresh to maintain refresh token continuity
-    #>    
+        1.0.8 - (2026-12-16) Add opt-in strict authentication, retry classification and complete paging.
+        1.0.9 - (2026-12-17) Check strict HTTP status and limit retries and paging across an operation.
+        1.0.10 - (2026-12-18) Allow callers to require complete collections before changing existing resources.
+        1.0.11 - (2026-12-18) Accept a null response after a successful default write.
+        1.0.12 - (2026-12-18) Verify single resources before writes and stop required reads on authentication failure.
+    #>
+
     param(
         [parameter(Mandatory = $true, ParameterSetName = "GET", HelpMessage = "Switch parameter used to specify the method operation as 'GET'.")]
         [switch]$Get,
@@ -98,16 +124,55 @@ function Invoke-MSGraphOperation {
         [parameter(Mandatory = $false, ParameterSetName = "DELETE")]
         [ValidateNotNullOrEmpty()]
         [ValidateSet("application/json", "image/png")]
-        [string]$ContentType = "application/json"
+        [string]$ContentType = "application/json",
+
+        [switch]$StrictGraph,
+
+        [Parameter(ParameterSetName = 'GET')]
+        [switch]$Collection,
+
+        [Parameter(ParameterSetName = 'GET')]
+        [switch]$RequireCompleteCollection,
+
+        [Parameter(ParameterSetName = 'GET')]
+        [switch]$RequireSingleResource,
+
+        [Parameter(ParameterSetName = 'GET')]
+        [string]$ExpectedId,
+
+        [Parameter(ParameterSetName = 'POST')]
+        [switch]$RequireId
     )
     Begin {
+        if ($StrictGraph) {
+            $ErrorActionPreference = 'Stop'
+            $null = Test-AuthenticationState -StrictGraph
+        }
+        if (($RequireSingleResource -or ($StrictGraph -and $PSBoundParameters.ContainsKey('ExpectedId'))) -and
+            -not (Test-GraphResourceId -Id $ExpectedId)) {
+            throw 'Expected one valid Graph resource ID.'
+        }
+        # A legacy break can exit a calling loop. A prerequisite read must
+        # explicitly report failure, even if a later request could succeed.
+        $requiredRead = $RequireSingleResource -or $RequireCompleteCollection
+
         # Check if authentication header exists
         if ($Global:AuthenticationHeader -eq $null) {
-            Write-Warning -Message "Unable to find authentication header, use Connect-MSIntuneGraph function before running this function"; break
+            $message = 'Unable to find authentication header, use Connect-MSIntuneGraph function before running this function'
+            if ($requiredRead) { throw $message }
+            Write-Warning -Message $message
+            break
         }
 
         # Check if access token needs refresh
-        if (-not (Test-AccessToken)) {
+        try {
+            $validToken = Test-AccessToken
+        }
+        catch {
+            if ($StrictGraph) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
+            throw
+        }
+        if (-not $validToken) {
             Write-Verbose -Message "Access token requires renewal"
             
             # Attempt silent refresh if refresh token is available
@@ -120,19 +185,36 @@ function Invoke-MSGraphOperation {
                     else { 
                         @("DeviceManagementApps.ReadWrite.All", "offline_access") 
                     }
-                    Update-AccessTokenFromRefreshToken -TenantID $Global:AccessTokenTenantID -ClientID $Global:AccessToken.client_id -RefreshToken $Global:AccessToken.RefreshToken -Scopes $Scopes
+                    $refresh = @{
+                        TenantID     = $Global:AccessTokenTenantID
+                        ClientID     = $Global:AccessToken.client_id
+                        RefreshToken = $Global:AccessToken.RefreshToken
+                        Scopes       = $Scopes
+                    }
+                    Update-AccessTokenFromRefreshToken @refresh
                     
                     # Update authentication header with new token
-                    $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken
+                    $headerOptions = @{}
+                    if ($StrictGraph) { $headerOptions.RefreshClientID = $refresh.ClientID }
+                    $Global:AuthenticationHeader = New-AuthenticationHeader -AccessToken $Global:AccessToken @headerOptions
                     Write-Verbose -Message "Successfully refreshed access token silently"
                 }
                 catch {
+                    if ($StrictGraph) {
+                        # A refresh can replace the token before header validation fails.
+                        Clear-Variable -Name AuthenticationHeader -Scope Global -ErrorAction SilentlyContinue
+                        throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed)
+                    }
+                    if ($requiredRead) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
                     Write-Warning -Message "Silent token refresh failed: $($_). Please re-authenticate using Connect-MSIntuneGraph"
                     break
                 }
             }
             else {
-                Write-Warning -Message "Access token has expired and no refresh token is available. Please re-authenticate using Connect-MSIntuneGraph"
+                if ($StrictGraph) { throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed) }
+                $message = 'Access token has expired and no refresh token is available. Please re-authenticate using Connect-MSIntuneGraph'
+                if ($requiredRead) { throw $message }
+                Write-Warning -Message $message
                 break
             }
         }
@@ -142,47 +224,93 @@ function Invoke-MSGraphOperation {
         $RetryDelayRange = @{ Min = 5; Max = 30 }
     }
     Process {
-        # Construct list as return value for handling both single and multiple instances in response from call
-        $GraphResponseList = New-Object -TypeName "System.Collections.ArrayList"
-
         # Construct full URI
         $GraphURI = "https://graph.microsoft.com/$($APIVersion)/$($Resource)"
         Write-Verbose -Message "$($PSCmdlet.ParameterSetName) $($GraphURI)"        
 
-        # Call Graph API and get JSON response with pagination and retry support
+        $RequestParams = @{
+            Uri         = $GraphURI
+            Headers     = $Global:AuthenticationHeader
+            Method      = $PSCmdlet.ParameterSetName
+            ErrorAction = 'Stop'
+            Verbose     = $false
+        }
+        if ($RequestParams.Method -in 'POST', 'PUT', 'PATCH') {
+            $RequestParams.Body = $Body
+            $RequestParams.ContentType = $ContentType
+        }
+        if ($StrictGraph) {
+            $responseParams = @{
+                Request     = $RequestParams
+                MaxAttempts = $MaxRetryAttempts
+                Collection  = $Collection -or $RequireCompleteCollection
+                ExpectedId  = $ExpectedId
+                RequireId   = $RequireId
+            }
+            return Invoke-StrictGraphOperation @responseParams
+        }
+
+        # Retain the original paging, warning and retry behavior for default calls.
+        $GraphResponseList = New-Object -TypeName "System.Collections.ArrayList"
         $GraphResponseProcess = $true
+        if ($RequireCompleteCollection) {
+            $expectedCount = $null
+            $firstPage = [uri]$GraphURI
+            $seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        }
         do {
+            if ($RequireCompleteCollection -and (-not $seenPages.Add($GraphURI) -or $seenPages.Count -gt 1000)) {
+                throw 'Repeated continuation or page limit exceeded.'
+            }
             $RetryAttempt = 0
             $RequestSucceeded = $false
 
             while (-not $RequestSucceeded -and $RetryAttempt -lt $MaxRetryAttempts) {
                 try {
-                    # Construct table of default request parameters
-                    $RequestParams = @{
-                        "Uri" = $GraphURI
-                        "Headers" = $Global:AuthenticationHeader
-                        "Method" = $PSCmdlet.ParameterSetName
-                        "ErrorAction" = "Stop"
-                        "Verbose" = $false
-                    }
-
-                    switch ($PSCmdlet.ParameterSetName) {
-                        "POST" {
-                            $RequestParams.Add("Body", $Body)
-                            $RequestParams.Add("ContentType", $ContentType)
-                        }
-                        "PATCH" {
-                            $RequestParams.Add("Body", $Body)
-                            $RequestParams.Add("ContentType", $ContentType)
-                        }
-                        "PUT" {
-                            $RequestParams.Add("Body", $Body)
-                            $RequestParams.Add("ContentType", $ContentType)
-                        }
-                    }
-
+                    $RequestParams.Uri = $GraphURI
                     # Invoke Graph request
                     $GraphResponse = Invoke-RestMethod @RequestParams
+
+                    # A successful write can return no body. There is no object
+                    # to inspect for paging, and the write has already run.
+                    if ($null -eq $GraphResponse -and $PSCmdlet.ParameterSetName -ne 'GET') { return }
+
+                    if ($RequireSingleResource) {
+                        if ($GraphResponse -is [array] -or $null -ne $GraphResponse.error -or
+                            $null -ne $GraphResponse.value -or $null -ne $GraphResponse.'@odata.nextLink' -or
+                            -not (Test-GraphResourceId -Id $GraphResponse.id) -or $GraphResponse.id -ne $ExpectedId) {
+                            throw 'Expected one matching resource.'
+                        }
+                        return $GraphResponse
+                    }
+
+                    if ($RequireCompleteCollection) {
+                        if ($GraphResponse -is [array] -or $null -ne $GraphResponse.error -or $GraphResponse.value -isnot [array]) {
+                            throw 'Expected a collection response.'
+                        }
+                        # A single null or false row can otherwise look like an empty list.
+                        foreach ($row in $GraphResponse.value) {
+                            if ($null -eq $row -or ($row -isnot [System.Collections.IDictionary] -and
+                                $row.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject])) {
+                                throw 'Invalid collection item.'
+                            }
+                        }
+                        $count = $GraphResponse.'@odata.count'
+                        if ($null -ne $count) {
+                            if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or
+                                ($null -ne $expectedCount -and $expectedCount -ne $count)) {
+                                throw 'Invalid collection count.'
+                            }
+                            $expectedCount = $count
+                        }
+                        $next = $GraphResponse.'@odata.nextLink'
+                        $uri = $null
+                        if ($null -ne $next -and ($next -isnot [string] -or -not [uri]::TryCreate($next, [UriKind]::Absolute, [ref]$uri) -or
+                            $uri.Scheme -ne 'https' -or $uri.Authority -ne $firstPage.Authority -or $uri.UserInfo -or
+                            $uri.Fragment -or $uri.AbsolutePath -ne $firstPage.AbsolutePath)) {
+                            throw 'Invalid collection continuation.'
+                        }
+                    }
 
                     # Mark request as successful
                     $RequestSucceeded = $true
@@ -379,13 +507,16 @@ function Invoke-MSGraphOperation {
                     # Handle error based on operation type
                     switch ($PSCmdlet.ParameterSetName) {
                         "GET" {
-                            # Output warning message for GET operations
-                            if ($HttpStatusCodeInteger -gt 0) {
-                                Write-Warning -Message "Graph request failed with status code '$($HttpStatusCodeInteger) ($($ExceptionItem.Exception.Response.StatusCode))'. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
+                            # Keep the original warning text. A caller preparing a write
+                            # must also be able to distinguish failure from an empty list.
+                            $failureMessage = if ($HttpStatusCodeInteger -gt 0) {
+                                "Graph request failed with status code '$($HttpStatusCodeInteger) ($($ExceptionItem.Exception.Response.StatusCode))'. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
                             }
                             else {
-                                Write-Warning -Message "Graph request failed. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
+                                "Graph request failed. Error details: $($ResponseBody.ErrorCode) - $($ResponseBody.ErrorMessage)"
                             }
+                            if ($requiredRead) { throw $failureMessage }
+                            Write-Warning -Message $failureMessage
 
                             # Set graph response as handled and stop processing loop
                             $GraphResponseProcess = $false
@@ -404,6 +535,10 @@ function Invoke-MSGraphOperation {
             }
         }
         until ($GraphResponseProcess -eq $false)
+
+        if ($RequireCompleteCollection -and $null -ne $expectedCount -and $expectedCount -ne $GraphResponseList.Count) {
+            throw 'Incomplete collection response.'
+        }
 
         # Handle return value
         return $GraphResponseList

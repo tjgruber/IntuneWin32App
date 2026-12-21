@@ -16,13 +16,14 @@ function Get-IntuneWin32AppRelationship {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2021-04-02
-        Updated:     2023-10-30
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2021-04-02) Function created
         1.0.1 - (2021-08-31) Updated to use new authentication header
         1.0.2 - (2023-09-04) Renamed function, was not named correctly. Added Type parameter and updated with Test-AccessToken.
         1.0.3 - (2023-10-30) Convert from private to public function and rename to Get-IntuneWin32AppRelationship
+        1.0.4 - (2026-12-18) Check for a single relationship without relying on a row count property.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -45,30 +46,8 @@ function Get-IntuneWin32AppRelationship {
     }
     Process {
         try {
-            # Define static variables
-            $RelationshipExistence = $false
-
-            # Attempt to call Graph and retrieve supersedence configuration for Win32 app
-            $Win32AppRelationshipResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)/relationships" -ErrorAction "Stop"
-
-            # Switch depending on input type
-            if ($null -ne $Win32AppRelationshipResponse -and $Win32AppRelationshipResponse.Count -gt 0) {
-                switch ($Type) {
-                    "Dependency" {
-                        if ($Win32AppRelationshipResponse.'@odata.type' -like "#microsoft.graph.mobileAppDependency") {
-                            $RelationshipExistence = $true
-                        }
-                    }
-                    "Supersedence" {
-                        if ($Win32AppRelationshipResponse.'@odata.type' -like "#microsoft.graph.mobileAppSupersedence") {
-                            $RelationshipExistence = $true
-                        }
-                    }
-                }
-            }
-
-            # Handle return value - explicitly return boolean
-            return $RelationshipExistence
+            $matchesByType = @(Get-GraphAppRelationship -AppID $ID -Type $Type)
+            return ($matchesByType.Count -gt 0)
         }
         catch [System.Exception] {
             Write-Warning -Message "An error occurred while retrieving relationships configuration for Win32 app: $($ID). Error message: $($_.Exception.Message)"

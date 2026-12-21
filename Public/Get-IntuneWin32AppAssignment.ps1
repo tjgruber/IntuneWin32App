@@ -18,11 +18,18 @@ function Get-IntuneWin32AppAssignment {
     .PARAMETER Intent
         Specify the intent to further scope the group name assignment.
 
+    .PARAMETER StrictGraph
+        Stop on authentication errors, failed or incomplete reads, and ambiguous writes.
+        Include AppID, AssignmentID and AutoUpdateSettings for comparison and precise removal.
+
+    .EXAMPLE
+        Get-IntuneWin32AppAssignment -ID $appId -StrictGraph
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-04-29
-        Updated:     2024-01-05
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-04-29) Function created
@@ -33,7 +40,11 @@ function Get-IntuneWin32AppAssignment {
         1.0.5 - (2021-08-31) Updated to use new authentication header
         1.0.6 - (2023-09-04) Updated with Test-AccessToken function. Added new properties in the output of assignments, such as FilterID, FilterType, DeliveryOptimizationPriority, Notifications, RestartSettings and InstallTimeSettings.
         1.0.7 - (2024-01-05) Improved the property output from function to include the same properties independent of the parameter set name used
+        1.0.8 - (2026-12-16) Expose app and assignment IDs and require complete reads in strict mode.
+        1.0.9 - (2026-12-17) Enforce strict authentication and return auto-update settings on strict reads.
+        1.0.10 - (2026-12-18) Return single app and assignment matches on Windows PowerShell.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "DisplayName", HelpMessage = "Specify the display name for a Win32 application.")]
@@ -51,30 +62,40 @@ function Get-IntuneWin32AppAssignment {
         [parameter(Mandatory = $false, ParameterSetName = "Group", HelpMessage = "Specify the intent to further scope the group name assignment.")]
         [ValidateNotNullOrEmpty()]
         [ValidateSet("required", "available", "uninstall")]
-        [string]$Intent
+        [string]$Intent,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
+        $ErrorActionPreference = "Stop"
+
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
-
-        # Set script variable for error action preference
-        $ErrorActionPreference = "Stop"
     }
     Process {
         # Construct list of Win32 apps to query for assignments
         $Win32AppList = New-Object -TypeName "System.Collections.Generic.List[Object]"
 
+        # Keep collection results as arrays. A single PSCustomObject has no implicit Count on Windows PowerShell.
         switch ($PSCmdlet.ParameterSetName) {
             "DisplayName" {
-                $Win32MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
                 if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
+                    if ($StrictGraph) {
+                        foreach ($item in $Win32MobileApps) {
+                            if ($item.displayName -isnot [string] -or [string]::IsNullOrWhiteSpace($item.displayName)) {
+                                throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Missing app display name.')
+                            }
+                        }
+                    }
                     Write-Verbose -Message "Filtering for Win32 apps matching displayName: $($DisplayName)"
                     $Win32MobileApps = $Win32MobileApps | Where-Object { $_.displayName -like "*$($DisplayName)*" }
                     if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                         foreach ($Win32MobileApp in $Win32MobileApps) {
-                            $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)"
+                            $Win32App = Get-GraphWin32App -ID $Win32MobileApp.id -StrictGraph:$StrictGraph
                             $Win32AppList.Add($Win32App)
                         }
                     }
@@ -88,7 +109,7 @@ function Get-IntuneWin32AppAssignment {
             }
             "ID" {
                 try {
-                    $Win32MobileApp = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)" -ErrorAction "Stop"
+                    $Win32MobileApp = Get-GraphWin32App -ID $ID -StrictGraph:$StrictGraph
                     if ($null -ne $Win32MobileApp) {
                         $Win32AppList.Add($Win32MobileApp)
                     }
@@ -97,11 +118,12 @@ function Get-IntuneWin32AppAssignment {
                     }
                 }
                 catch [System.Exception] {
+                    if ($StrictGraph) { throw }
                     Write-Warning -Message "An error occurred while retrieving Win32 app with ID: $($ID). Error message: $($_.Exception.Message)"
                 }
             }
             "Group" {
-                $Win32MobileApps = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
+                [object[]]$Win32MobileApps = Get-GraphWin32App -StrictGraph:$StrictGraph
                 if ($null -ne $Win32MobileApps -and $Win32MobileApps.Count -gt 0) {
                     foreach ($Win32MobileApp in $Win32MobileApps) {
                         $Win32AppList.Add($Win32MobileApp) | Out-Null
@@ -121,8 +143,13 @@ function Get-IntuneWin32AppAssignment {
             foreach ($Win32MobileApp in $Win32AppList) {
                 try {
                     # Attempt to call Graph and retrieve all assignments for each Win32 app
-                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)/assignments" -ErrorAction Stop
+                    [object[]]$Win32AppAssignmentResponse = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileApp.id)/assignments" -ErrorAction Stop -Collection -StrictGraph:$StrictGraph
                     if ($null -ne $Win32AppAssignmentResponse -and $Win32AppAssignmentResponse.Count -gt 0) {
+                        if ($StrictGraph) {
+                            foreach ($assignment in $Win32AppAssignmentResponse) {
+                                Assert-GraphAssignment -Assignment $assignment
+                            }
+                        }
                         if ($PSCmdlet.ParameterSetName -eq "Group") {
                             if ($PSBoundParameters["Intent"]) {
                                 $Win32AppAssignmentMatches = $Win32AppAssignmentResponse | Where-Object { ($PSItem.target.'@odata.type' -like "*groupAssignmentTarget") -and ($PSItem.intent -like $Intent) }
@@ -134,7 +161,7 @@ function Get-IntuneWin32AppAssignment {
                             foreach ($Win32AppAssignment in $Win32AppAssignmentMatches) {
                                 try {
                                     # Retrieve group name from given group id
-                                    $AzureADGroupResponse = Invoke-AzureADGraphRequest -Resource "groups/$($Win32AppAssignment.target.groupId)" -Method "GET"
+                                    $AzureADGroupResponse = Invoke-AzureADGraphRequest -Resource "groups/$($Win32AppAssignment.target.groupId)" -Method "GET" -StrictGraph:$StrictGraph
                                     if ($AzureADGroupResponse.displayName -like "*$($GroupName)*") {
                                         Write-Verbose -Message "Win32 app assignment '$($Win32AppAssignment.id)' for app '$($Win32MobileApp.displayName)' matched group name: $($GroupName)"
     
@@ -163,16 +190,23 @@ function Get-IntuneWin32AppAssignment {
                                             RestartSettings = $Win32AppAssignment.settings.restartSettings
                                             InstallTimeSettings = $Win32AppAssignment.settings.installTimeSettings
                                         }
+                                        if ($StrictGraph) {
+                                            $PSObject | Add-Member -NotePropertyName AppID -NotePropertyValue $Win32MobileApp.id
+                                            $PSObject | Add-Member -NotePropertyName AssignmentID -NotePropertyValue $Win32AppAssignment.id
+                                            $PSObject | Add-Member -NotePropertyName AutoUpdateSettings -NotePropertyValue $Win32AppAssignment.settings.autoUpdateSettings
+                                        }
                                         $Win32AppAssignmentList.Add($PSObject) | Out-Null
                                     }
                                 }
                                 catch [System.Exception] {
+                                    if ($StrictGraph) { throw }
                                     Write-Warning -Message "An error occurred while resolving groupId for assignment with ID: $($Win32AppAssignment.id). Error message: $($_.Exception.Message)"
                                 }
                             }
                         }
                         else {
                             foreach ($Win32AppAssignment in $Win32AppAssignmentResponse) {
+                                if ($StrictGraph) { $GroupMode = $null }
                                 # Determine if assignment is either Include or Exclude for GroupMode property output
                                 switch ($Win32AppAssignment.target.'@odata.type') {
                                     "#microsoft.graph.groupAssignmentTarget" {
@@ -185,7 +219,7 @@ function Get-IntuneWin32AppAssignment {
 
                                 # If data type is of type 'groupAssignmentTarget' then retrieve group name from given group id
                                 if ($Win32AppAssignment.target.'@odata.type' -like '*groupAssignmentTarget') {
-                                    $AzureADGroupResponse = Invoke-AzureADGraphRequest -Resource "groups/$($Win32AppAssignment.target.groupId)" -Method "GET"
+                                    $AzureADGroupResponse = Invoke-AzureADGraphRequest -Resource "groups/$($Win32AppAssignment.target.groupId)" -Method "GET" -StrictGraph:$StrictGraph
                                 }
                                 else {
                                     $AzureADGroupResponse = $null
@@ -206,6 +240,11 @@ function Get-IntuneWin32AppAssignment {
                                     RestartSettings = $Win32AppAssignment.settings.restartSettings
                                     InstallTimeSettings = $Win32AppAssignment.settings.installTimeSettings
                                 }
+                                if ($StrictGraph) {
+                                    $PSObject | Add-Member -NotePropertyName AppID -NotePropertyValue $Win32MobileApp.id
+                                    $PSObject | Add-Member -NotePropertyName AssignmentID -NotePropertyValue $Win32AppAssignment.id
+                                    $PSObject | Add-Member -NotePropertyName AutoUpdateSettings -NotePropertyValue $Win32AppAssignment.settings.autoUpdateSettings
+                                }
                                 $Win32AppAssignmentList.Add($PSObject) | Out-Null
                             }
                         }
@@ -215,6 +254,7 @@ function Get-IntuneWin32AppAssignment {
                     }
                 }
                 catch [System.Exception] {
+                    if ($StrictGraph) { throw }
                     Write-Warning -Message "An error occurred while retrieving Win32 app assignments for app with ID: $($Win32MobileApp.id). Error message: $($_.Exception.Message)"
                 }
             }

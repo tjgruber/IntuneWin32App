@@ -16,7 +16,7 @@ function Add-IntuneWin32AppAssignmentGroup {
         Specify the ID for a Win32 application.
 
     .PARAMETER GroupID
-        Specify the ID for an Azure AD group.        
+        Specify the ID for an Azure AD group.
 
     .PARAMETER Intent
         Specify the intent of the assignment, either required, available or uninstall.
@@ -29,18 +29,24 @@ function Add-IntuneWin32AppAssignmentGroup {
 
     .PARAMETER DeadlineTime
         Specify a date time object for the deadline of the assignment.
+        StrictGraph sends the absolute deadline even if it has passed, so a change
+        to unrelated settings does not require moving an existing deadline.
 
     .PARAMETER UseLocalTime
-        Specify to use either UTC of device local time for the assignment, set to 'True' for device local time and 'False' for UTC.
+        Use device-local time when true, or UTC when false. In strict mode supply
+        AvailableTime or DeadlineTime with this option. Device-local dates must be
+        DateTime values with Kind Unspecified to preserve the intended clock time.
 
     .PARAMETER DeliveryOptimizationPriority
         Specify to download content in the background using default value of 'notConfigured', or set to download in foreground using 'foreground'.
 
     .PARAMETER AutoUpdateSupersededApps
-        Specify to automatically update superseded app using default value of 'notConfigured'.
+        Specify the automatic update behavior for superseded apps. In strict mode
+        the intent must be available and the app must supersede another app.
 
     .PARAMETER EnableRestartGracePeriod
-        Specify whether Restart Grace Period functionality for this assignment should be configured, additional parameter input using at least RestartGracePeriod and RestartCountDownDisplay is required.
+        Enable a restart grace period. In strict mode, enable this option before
+        supplying a grace period, countdown or snooze duration.
 
     .PARAMETER RestartGracePeriod
         Specify the device restart grace period in minutes.
@@ -52,16 +58,29 @@ function Add-IntuneWin32AppAssignmentGroup {
         Specify a count in minutes for snoozing the restart notification, if not specified the snooze functionality is now allowed.
 
     .PARAMETER FilterName
-        Specify the name of an existing Filter.
+        Specify the name of an existing filter. StrictGraph requires exactly
+        one literal, case-insensitive match across all pages.
 
     .PARAMETER FilterMode
-        Specify the filter mode of the specified Filter, e.g. Include or Exclude.
+        Specify Include or Exclude. Required with FilterID or strict FilterName. Legacy FilterName defaults to Include.
+
+    .PARAMETER FilterID
+        Supply a resolved filter ID for a group inclusion. This enables StrictGraph,
+        skips the filter name lookup and cannot be combined with FilterName.
+
+    .PARAMETER StrictGraph
+        Stop on failed or incomplete requests. Check the group ID, group mode and
+        intent for duplicates before writing. Read back the assignment before
+        retrying a write with an unknown outcome.
+
+    .EXAMPLE
+        Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $group.id -Intent required -FilterID $filter.id -FilterMode Include
 
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-09-20
-        Updated:     2023-09-20
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-09-20) Function created
@@ -71,7 +90,11 @@ function Add-IntuneWin32AppAssignmentGroup {
         1.0.4 - (2023-09-04) Updated with Test-AccessToken function
         1.0.5 - (2023-09-20) Updated with FilterName and FilterMode parameters
         1.0.6 - (2026-01-18) Added AutoUpdateSupersededApps parameter for automatic supersedence updates
+        1.0.7 - (2026-12-16) Added FilterID and opt-in strict request and duplicate checks.
+        1.0.8 - (2026-12-17) Validate strict assignment settings and device-local times before writing.
+        1.0.9 - (2026-12-18) Verify the app identity and complete assignment list before adding an assignment.
     #>
+
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "GroupInclude", HelpMessage = "Specify the Group Mode of the assignment to be Include for the Win32 app.")]
@@ -136,7 +159,7 @@ function Add-IntuneWin32AppAssignmentGroup {
         [ValidateNotNullOrEmpty()]
         [ValidateRange(1, 240)]
         [int]$RestartCountDownDisplay = 15,
-        
+
         [parameter(Mandatory = $false, ParameterSetName = "GroupInclude", HelpMessage = "Specify a count in minutes for snoozing the restart notification, if not specified the snooze functionality is now allowed.")]
         [ValidateNotNullOrEmpty()]
         [ValidateRange(1, 712)]
@@ -148,11 +171,43 @@ function Add-IntuneWin32AppAssignmentGroup {
 
         [parameter(Mandatory = $false, ParameterSetName = "GroupInclude", HelpMessage = "Specify the filter mode of the specified Filter, e.g. Include or Exclude.")]
         [ValidateSet("Include", "Exclude")]
-        [string]$FilterMode
+        [string]$FilterMode,
+
+        [Parameter(ParameterSetName = 'GroupInclude')]
+        [ValidateNotNullOrEmpty()]
+        [string]$FilterID,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
+        if ($StrictGraph -or $PSBoundParameters.ContainsKey('FilterID')) {
+            $ErrorActionPreference = 'Stop'
+            $StrictGraph = $true
+        }
+        if ($PSBoundParameters.ContainsKey('FilterID')) {
+            if ($PSBoundParameters.ContainsKey('FilterName')) {
+                throw 'Specify either FilterID or FilterName.'
+            }
+            if (-not $FilterMode -or -not (Test-GraphResourceId -Id $FilterID)) {
+                throw 'A valid FilterID and a FilterMode of Include or Exclude are required together.'
+            }
+        }
+        if ($StrictGraph) {
+            if (-not $Include -and -not $Exclude) {
+                throw 'Specify Include or Exclude.'
+            }
+            if (-not (Test-GraphResourceId -Id $ID) -or -not (Test-GraphResourceId -Id $GroupID)) {
+                throw 'Specify valid app and group IDs.'
+            }
+            if ($FilterName -and -not $FilterMode) { throw 'Strict filter lookup requires FilterMode.' }
+            if ($FilterMode -and -not $FilterName -and -not $FilterID) {
+                throw 'FilterMode requires FilterName or FilterID.'
+            }
+        }
+
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
@@ -162,21 +217,39 @@ function Add-IntuneWin32AppAssignmentGroup {
         # Validate that AutoUpdateSupersededApps is only allowed with Intent equals available
         if ($PSBoundParameters["AutoUpdateSupersededApps"]) {
             if ($PSBoundParameters["Intent"] -ne "available") {
+                if ($StrictGraph) { throw 'AutoUpdateSupersededApps requires the available intent.' }
                 Write-Warning -Message "Validation failed for parameter input, AutoUpdateSupersededApps is only allowed with Intent equals available."; break
             }
+        }
+
+        if ($StrictGraph) {
+            Assert-GraphAssignmentInput -Parameters $PSBoundParameters
+        }
+
+        # PowerShell binds offset timestamps as local DateTime values.
+        # In UTC mode, recover the instant before comparing or serializing it.
+        if ($StrictGraph -and -not $UseLocalTime) {
+            if ($AvailableTime.Kind -eq [DateTimeKind]::Local) { $AvailableTime = $AvailableTime.ToUniversalTime() }
+            if ($DeadlineTime.Kind -eq [DateTimeKind]::Local) { $DeadlineTime = $DeadlineTime.ToUniversalTime() }
+        }
+        if ($StrictGraph -and $PSBoundParameters.ContainsKey('AvailableTime') -and
+            $PSBoundParameters.ContainsKey('DeadlineTime') -and $DeadlineTime -lt $AvailableTime) {
+            throw 'DeadlineTime cannot precede AvailableTime.'
         }
 
         # Validate that Available parameter input datetime object is in the past if the Deadline parameter is not passed on the command line
         if ($PSBoundParameters["AvailableTime"]) {
             if (-not($PSBoundParameters["DeadlineTime"])) {
-                if ($AvailableTime -gt (Get-Date).AddDays(-1)) {
+                $now = if ($StrictGraph -and -not $UseLocalTime) { [DateTime]::UtcNow } else { Get-Date }
+                if ($AvailableTime -gt $now.AddDays(-1)) {
+                    if ($StrictGraph) { throw 'AvailableTime must be at least one day in the past when DeadlineTime is omitted.' }
                     Write-Warning -Message "Validation failed for parameter input, available date time needs to be before the current used 'as soon as possible' deadline date and time, with a offset of 1 day"; break
                 }
             }
         }
 
-        # Validate that Deadline parameter input datetime object is in the future if the Available parameter is not passed on the command line
-        if ($PSBoundParameters["DeadlineTime"]) {
+        # Strict callers can preserve an existing absolute deadline on a replacement.
+        if (-not $StrictGraph -and $PSBoundParameters["DeadlineTime"]) {
             if (-not($PSBoundParameters["AvailableTime"])) {
                 if ($DeadlineTime -lt (Get-Date)) {
                     Write-Warning -Message "Validation failed for parameter input, deadline date time needs to be after the current used 'as soon as possible' available date and time"; break
@@ -202,7 +275,7 @@ function Add-IntuneWin32AppAssignmentGroup {
         }
 
         # Output warning message that additional required parameters for filter assignment configuration is required
-        if ($PSBoundParameters["FilterMode"]) {
+        if ($PSBoundParameters["FilterMode"] -and -not $FilterID) {
             if (-not($PSBoundParameters["FilterName"])) {
                 Write-Warning -Message "FilterMode parameter was specified but required parameter FilterName was not, please specify a Filter name to use for this assignment"
             }
@@ -217,8 +290,16 @@ function Add-IntuneWin32AppAssignmentGroup {
         }
     }
     Process {
-        # Get Filter object if parameter is passed on command line
-        if ($PSBoundParameters["FilterName"]) {
+        $AssignmentFilter = $null
+        if ($FilterID) {
+            $AssignmentFilter = @{ id = $FilterID }
+            $FilterMode = $FilterMode.ToLowerInvariant()
+        }
+        elseif ($StrictGraph -and $FilterName) {
+            $AssignmentFilter = Resolve-IntuneAssignmentFilter -FilterName $FilterName
+            $FilterMode = $FilterMode.ToLowerInvariant()
+        }
+        elseif ($PSBoundParameters["FilterName"]) {
             # Ensure Filter mode is lowercase
             $FilterMode = $FilterMode.ToLower()
 
@@ -238,16 +319,18 @@ function Add-IntuneWin32AppAssignmentGroup {
 
         # Retrieve Win32 app by ID from parameter input
         Write-Verbose -Message "Querying for Win32 app using ID: $($ID)"
-        $Win32App = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($ID)"
+        $Win32App = Get-GraphWin32App -ID $ID -ForWrite -StrictGraph:$StrictGraph
         if ($null -ne $Win32App) {
-            $Win32AppID = $Win32App.id
+            $Win32AppID = $ID
 
             # Construct target assignment body
             switch ($PSCmdlet.ParameterSetName) {
                 "GroupInclude" {
+                    $GroupMode = 'Include'
                     $DataType = "#microsoft.graph.groupAssignmentTarget"
                 }
                 "GroupExclude" {
+                    $GroupMode = 'Exclude'
                     $DataType = "#microsoft.graph.exclusionGroupAssignmentTarget"
                 }
             }
@@ -281,8 +364,15 @@ function Add-IntuneWin32AppAssignmentGroup {
                 }
             }
 
+            if ($StrictGraph -and $PSBoundParameters.ContainsKey('AutoUpdateSupersededApps')) {
+                $count = $Win32App.supersededAppCount
+                if (($count -isnot [int] -and $count -isnot [long]) -or $count -le 0) {
+                    throw 'AutoUpdateSupersededApps requires an app that supersedes another app.'
+                }
+            }
+
             # Amend autoUpdateSettings property if Intent equals available and the app supersedes another app
-            if (($Intent -eq "available") -and ($Win32App.supersededAppCount -gt 0)) {
+            if (($Include -or -not $StrictGraph) -and ($Intent -eq "available") -and ($Win32App.supersededAppCount -gt 0)) {
                 $Win32AppAssignmentBody.settings.autoUpdateSettings = @{
                     "autoUpdateSupersededAppsState" = $AutoUpdateSupersededApps
                 }
@@ -292,7 +382,7 @@ function Add-IntuneWin32AppAssignmentGroup {
             if (($PSBoundParameters["AvailableTime"]) -and (-not($PSBoundParameters["DeadlineTime"]))) {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
-                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime)
+                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime -PreservePrecision:$StrictGraph)
                     "deadlineDateTime" = $null
                 }
             }
@@ -302,7 +392,7 @@ function Add-IntuneWin32AppAssignmentGroup {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
                     "startDateTime" = $null
-                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime)
+                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime -PreservePrecision:$StrictGraph)
                 }
             }
 
@@ -310,8 +400,8 @@ function Add-IntuneWin32AppAssignmentGroup {
             if (($PSBoundParameters["AvailableTime"]) -and ($PSBoundParameters["DeadlineTime"])) {
                 $Win32AppAssignmentBody.settings.installTimeSettings = @{
                     "useLocalTime" = $UseLocalTime
-                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime)
-                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime)
+                    "startDateTime" = (ConvertTo-JSONDate -InputObject $AvailableTime -PreservePrecision:$StrictGraph)
+                    "deadlineDateTime" = (ConvertTo-JSONDate -InputObject $DeadlineTime -PreservePrecision:$StrictGraph)
                 }
             }
 
@@ -327,27 +417,46 @@ function Add-IntuneWin32AppAssignmentGroup {
                     }
                 }
                 else {
+                    if ($StrictGraph) { throw 'Restart grace period requires the basedOnReturnCode restart behavior.' }
                     Write-Warning -Message "Win32 app was not configured for restart settings, ensure restart behavior is configured with 'Based on return code'"
                 }
             }
 
-            $DuplicateAssignment = Test-IntuneWin32AppAssignment -ID $Win32AppID -Target "Group"
+            $duplicateParams = @{
+                ID          = $Win32AppID
+                Target      = 'Group'
+                GroupID     = $GroupID
+                GroupMode   = $GroupMode
+                Intent      = $Intent
+                StrictGraph = $StrictGraph
+            }
+            $DuplicateAssignment = Test-IntuneWin32AppAssignment @duplicateParams
             if ($DuplicateAssignment -eq $false) {
+                # Preserve legacy verbose output unless preview or confirmation is requested.
+                $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+                if ($checkAction -and -not $PSCmdlet.ShouldProcess($Win32AppID, "Assign $Intent ($GroupMode group $GroupID)")) { return }
                 try {
-                    # Attempt to call Graph and create new assignment for Win32 app
-                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32AppID)/assignments" -Body ($Win32AppAssignmentBody | ConvertTo-Json) -ErrorAction Stop
+                    $requestParams = @{
+                        APIVersion  = 'Beta'
+                        Resource    = "deviceAppManagement/mobileApps/$Win32AppID/assignments"
+                        Body        = ConvertTo-Json -InputObject $Win32AppAssignmentBody -Depth 5
+                        StrictGraph = $StrictGraph
+                        ErrorAction = 'Stop'
+                    }
+                    $Win32AppAssignmentResponse = Invoke-MSGraphOperation -Post -RequireId @requestParams
+                    if ($StrictGraph) {
+                        Assert-GraphAssignmentResponse -Response $Win32AppAssignmentResponse -Requested $Win32AppAssignmentBody
+                    }
                     if ($Win32AppAssignmentResponse.id) {
                         Write-Verbose -Message "Successfully created Win32 app assignment with ID: $($Win32AppAssignmentResponse.id)"
                         Write-Output -InputObject $Win32AppAssignmentResponse
                     }
                 }
                 catch [System.Exception] {
+                    if ($StrictGraph) { throw }
                     Write-Warning -Message "An error occurred while creating a Win32 app assignment. Error message: $($_.Exception.Message)"
                 }
             }
-        }
-        else {
-            Write-Warning -Message "Query for Win32 app returned an empty result, no apps matching the specified search criteria with ID '$($ID)' was found"
         }
     }
 }

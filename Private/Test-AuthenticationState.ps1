@@ -8,32 +8,32 @@ function Test-AuthenticationState {
         This function does NOT validate token expiration or perform any refresh operations.
         It only checks that the required global variables exist and are not null/empty.
 
+    .PARAMETER StrictGraph
+        Stop the current call if the sign-in state is incomplete.
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2025-01-18
-        Updated:     2025-01-18
+        Updated:     2026-12-16
 
         Version history:
         1.0.0 - (2025-01-18) Function created for lightweight authentication state validation
+        1.0.1 - (2026-12-16) Reject missing or malformed sign-in state in strict mode.
     #>
+
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([switch]$StrictGraph)
+
     Process {
-        # Check for authentication header
-        if ($null -eq $Global:AuthenticationHeader) {
-            return $false
+        $header = $Global:AuthenticationHeader
+        $tenant = $Global:AccessTokenTenantID
+        $available = $null -ne $header -and $null -ne $Global:AccessToken -and -not [string]::IsNullOrEmpty($tenant)
+        if ($StrictGraph -and (-not $available -or [string]::IsNullOrWhiteSpace($tenant) -or
+            $header.Authorization -isnot [string] -or $header.Authorization -notmatch '\ABearer +\S+\z')) {
+            throw (Get-GraphErrorRecord -ErrorId GraphAuthenticationFailed)
         }
-
-        # Check for access token object
-        if ($null -eq $Global:AccessToken) {
-            return $false
-        }
-
-        # Check for tenant ID
-        if ([string]::IsNullOrEmpty($Global:AccessTokenTenantID)) {
-            return $false
-        }
-
-        # All required global variables are present
-        return $true
+        return $available
     }
 }

@@ -16,11 +16,13 @@ function Get-IntuneWin32AppCategory {
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2023-01-29
-        Updated:     2023-09-04
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2023-01-29) Function created
         1.0.1 - (2023-09-04) Updated with Test-AccessToken function
+        1.0.2 - (2026-12-18) Keep a single category when listing or filtering on Windows PowerShell.
+        1.0.3 - (2026-12-18) Encode category names on a fresh Windows PowerShell session.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -45,19 +47,13 @@ function Get-IntuneWin32AppCategory {
         # Construct list for output of categories
         $Win32AppCategoryList = New-Object -TypeName "System.Collections.ArrayList"
 
-        # Construct resource uri depending on parameter set name
-        switch ($PSCmdlet.ParameterSetName) {
-            "DisplayName" {
-                $Resource = "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$([System.Web.HttpUtility]::UrlEncode($DisplayName))'"
-            }
-            "List" {
-                $Resource = "deviceAppManagement/mobileAppCategories"
-            }
-        }
-
         try {
-            # Invoke Graph API call to retrieve categories
-            $Win32AppCategories = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource $Resource -ErrorAction "Stop"
+            if ($PSCmdlet.ParameterSetName -eq 'DisplayName') {
+                $Win32AppCategories = @(Get-GraphAppCategory -DisplayName $DisplayName)
+            }
+            else {
+                $Win32AppCategories = @(Invoke-MSGraphOperation -Get -APIVersion 'Beta' -Resource 'deviceAppManagement/mobileAppCategories' -ErrorAction Stop)
+            }
             if ($null -ne $Win32AppCategories -and $Win32AppCategories.Count -gt 0) {
                 foreach ($Win32AppCategory in $Win32AppCategories) {
                     $PSObject = [PSCustomObject]@{

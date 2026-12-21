@@ -40,7 +40,9 @@ function Add-IntuneWin32App {
         Specify whether to have the Win32 application featured in Company Portal or not.
 
     .PARAMETER CategoryName
-        Specify the name of either a single or an array of category names for the Win32 application.
+        Specify one or more category names. Each must resolve to a unique category
+        before the create request is sent. A failed lookup warns and stops the
+        operation, or throws with StrictGraph.
 
     .PARAMETER InstallCommandLine
         Specify the install command line for the Win32 application.
@@ -79,10 +81,11 @@ function Add-IntuneWin32App {
         Specify the name of either a single or an array of Scope Tag names to be set instead of the Default tag.
 
     .PARAMETER UseAzCopy
-        Specify the UseAzCopy parameter switch when adding an application with source files larger than 500MB.
+        Use AzCopy for packages with at least 100 MB of unencrypted content. StrictGraph requires
+        azcopy on PATH and checks for it before creating the app. Smaller packages use native upload.
 
     .PARAMETER AzCopyWindowStyle
-        Specify whether the AzCopy content transfer progress should use -WindowStyle Hidden or -NoNewWindow parameters for Start-Process. NoNewWindow will show transfer output, Hidden will not show progress but will support multi-threaded jobs.
+        Specify Hidden or NoNewWindow to control the AzCopy window.
 
     .PARAMETER UnattendedInstall
         Specify to enforce the MSI installer to run silently, with /quiet added to the install command line of the Win32 application.
@@ -90,11 +93,27 @@ function Add-IntuneWin32App {
     .PARAMETER UnattendedUninstall
         Specify to enforce the MSI installer to run silently, with /quiet added to the uninstall command line of the Win32 application.
 
+    .PARAMETER CreatedAppId
+        Pass a reference to a writable, untyped or string variable to capture the ID immediately after app creation, before
+        category and content operations. Cleared on entry. The ID alone does not prove upload success.
+        A reference to a property or index can point to a temporary value. Use a variable as shown below.
+        After a strict call fails, the error's Exception.Data['CreatedAppId'] also carries any captured ID.
+
+    .PARAMETER StrictGraph
+        Stop on failed or incomplete Graph requests and prevent automatic retries of ambiguous writes.
+        Return the completed app only after a successful upload, commit and read by ID.
+
+    .EXAMPLE
+        $id = $null
+        $app = Add-IntuneWin32App @appParameters -CreatedAppId ([ref]$id) -StrictGraph
+
+        If the call throws after creation, retain $id and inspect that app before deciding how to proceed.
+
     .NOTES
         Author:      Nickolaj Andersen
         Contact:     @NickolajA
         Created:     2020-01-04
-        Updated:     2023-09-02
+        Updated:     2026-12-18
 
         Version history:
         1.0.0 - (2020-01-04) Function created
@@ -115,7 +134,11 @@ function Add-IntuneWin32App {
         1.1.0 - (2023-03-17) Added parameter switch AllowAvailableUninstall. Fixed issue #77 related to scope tags and custom roles.
         1.1.1 - (2023-09-02) Added parameter MaximumInstallationTimeInMinutes. Updated with Test-AccessToken function.
         1.1.2 - (2024-12-19) Added logic to make Expand folder unique to avoid file access conflicts. (tjgruber)
+        1.1.3 - (2026-12-16) Added early ID capture and opt-in strict Graph handling throughout app creation.
+        1.1.4 - (2026-12-17) Check local upload requirements before strict creation and preserve the ID on subsequent errors.
+        1.1.5 - (2026-12-18) Resolve every category before sending the create request.
     #>
+
     [CmdletBinding(SupportsShouldProcess=$true, DefaultParameterSetName = "MSI")]
     param(
         [parameter(Mandatory = $true, ParameterSetName = "MSI", HelpMessage = "Specify a local path to where the win32 app .intunewin file is located.")]
@@ -128,7 +151,7 @@ function Add-IntuneWin32App {
             }
             else {
                 # Check if full path exist
-                if (Test-Path -Path $_) {
+                if ((Test-Path -LiteralPath $_) -or (Test-Path -Path $_)) {
                     # Check if file extension is intunewin
                     if ([System.IO.Path]::GetExtension((Split-Path -Path $_ -Leaf)) -like ".intunewin") {
                         return $true
@@ -255,7 +278,7 @@ function Add-IntuneWin32App {
         [ValidateNotNullOrEmpty()]
         [string[]]$ScopeTagName,
 
-        [parameter(Mandatory = $false, ParameterSetName = "MSI", HelpMessage = "Specify the UseAzCopy parameter switch when adding an application with source files larger than 500MB.")]
+        [parameter(Mandatory = $false, ParameterSetName = "MSI", HelpMessage = "Use AzCopy for packages of 100 MB or more.")]
         [parameter(Mandatory = $false, ParameterSetName = "EXE")]
         [ValidateNotNullOrEmpty()]
         [switch]$UseAzCopy,
@@ -272,11 +295,33 @@ function Add-IntuneWin32App {
 
         [parameter(Mandatory = $false, ParameterSetName = "MSI", HelpMessage = "Specify to enforce the MSI installer to run silently, with /quiet added to the uninstall command line of the Win32 application.")]
         [ValidateNotNullOrEmpty()]
-        [switch]$UnattendedUninstall
+        [switch]$UnattendedUninstall,
+
+        [Parameter()]
+        [ValidateNotNull()]
+        [ref]$CreatedAppId,
+
+        [Parameter()]
+        [switch]$StrictGraph
     )
     Begin {
+        if ($StrictGraph -or $PSBoundParameters.ContainsKey('CreatedAppId')) {
+            $ErrorActionPreference = 'Stop'
+        }
+        if ($PSBoundParameters.ContainsKey('CreatedAppId')) {
+            # An empty string also exposes references that silently convert null to zero.
+            try {
+                $CreatedAppId.Value = [string]::Empty
+                if ($CreatedAppId.Value -isnot [string]) { throw 'Cannot store a string.' }
+                $CreatedAppId.Value = $null
+            }
+            catch {
+                throw 'CreatedAppId requires a writable reference to an untyped or string variable.'
+            }
+        }
+
         # Ensure required authentication header variable exists
-        if (-not (Test-AuthenticationState)) {
+        if (-not (Test-AuthenticationState -StrictGraph:$StrictGraph)) {
             Write-Warning -Message "Authentication token was not found, use Connect-MSIntuneGraph before using this function"; break
         }
 
@@ -284,10 +329,39 @@ function Add-IntuneWin32App {
         $ErrorActionPreference = "Stop"
     }
     Process {
+        # Preserve legacy verbose output unless preview or confirmation is requested.
+        $checkAction = $StrictGraph -or $WhatIfPreference -or $ConfirmPreference -in 'Low', 'Medium'
+        if ($checkAction -and -not $PSCmdlet.ShouldProcess($DisplayName, 'Create and upload a Win32 app')) {
+            return
+        }
+
+        $graphOptions = @{
+            StrictGraph = $StrictGraph
+            APIVersion  = 'Beta'
+        }
+
+        $appId = $null
+        $extractionFolder = $null
         try {
             # Attempt to gather all possible meta data from specified .intunewin file
             Write-Verbose -Message "Attempting to gather additional meta data from .intunewin file: $($FilePath)"
-            $IntuneWinXMLMetaData = Get-IntuneWin32AppMetaData -FilePath $FilePath -ErrorAction Stop
+            if ($StrictGraph) {
+                # Resolve relative paths in the caller's PowerShell location before using .NET file APIs.
+                $package = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+                if ($package -isnot [System.IO.FileInfo]) { throw 'Expected one local .intunewin file.' }
+                $FilePath = $package.FullName
+                $folder = Join-Path -Path $package.DirectoryName -ChildPath ('Expand_' + [guid]::NewGuid().ToString('N'))
+                $extractionFolder = (New-Item -Path $folder -ItemType Directory -ErrorAction Stop).FullName
+                $prepared = Expand-IntuneWin32UploadPackage -FilePath $FilePath -Destination $extractionFolder
+                $IntuneWinXMLMetaData = $prepared.Metadata
+                $IntuneWinFilePath = $prepared.Payload
+                if ($UseAzCopy -and [Math]::Round($prepared.Size / 1MB, 2) -ge 100) {
+                    $azCopyPath = Resolve-AzCopyPath
+                }
+            }
+            else {
+                $IntuneWinXMLMetaData = Get-IntuneWin32AppMetaData -FilePath $FilePath -ErrorAction Stop
+            }
 
             if ($null -ne $IntuneWinXMLMetaData) {
                 Write-Verbose -Message "Successfully gathered additional meta data from .intunewin file"
@@ -298,7 +372,14 @@ function Add-IntuneWin32App {
                     foreach ($ScopeTagItem in $ScopeTagName) {
                         # Ensure a Scope Tag exist by given name from parameter input
                         Write-Verbose -Message "Querying for specified Scope Tag: $($ScopeTagItem)"
-                        $ScopeTag = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceManagement/roleScopeTags?`$filter=displayName eq '$($ScopeTagItem)'"
+                        $tagFilter = $ScopeTagItem
+                        if ($StrictGraph) {
+                            $tagFilter = [uri]::EscapeDataString($ScopeTagItem.Replace("'", "''"))
+                        }
+                        $ScopeTag = Invoke-MSGraphOperation @graphOptions -Get -Collection -Resource "deviceManagement/roleScopeTags?`$filter=displayName eq '$tagFilter'"
+                        if ($StrictGraph -and (@($ScopeTag).Count -ne 1 -or $ScopeTag.displayName -isnot [string] -or $ScopeTag.displayName -ne $ScopeTagItem)) {
+                            throw "Expected one Scope Tag matching '$ScopeTagItem'."
+                        }
                         if ($null -ne $ScopeTag) {
                             Write-Verbose -Message "Found Scope Tag with display name '$($ScopeTag.displayName)' and id: $($ScopeTag.id)"
                             $ScopeTagList.Add($ScopeTag.id) | Out-Null
@@ -309,23 +390,14 @@ function Add-IntuneWin32App {
                     }
                 }
 
-                # Get category identifier if parameter is passed on the command line
-                if ($PSBoundParameters["CategoryName"]) {
-                    $CategoryList = New-Object -TypeName "System.Collections.ArrayList"
-                    foreach ($CategoryNameItem in $CategoryName) {
-                        # Ensure category exist by given name from parameter input
-                        Write-Verbose -Message "Querying for specified Category: $($CategoryNameItem)"
-                        $Category = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileAppCategories?`$filter=displayName eq '$([System.Web.HttpUtility]::UrlEncode($CategoryNameItem))'" -ErrorAction "Stop"
-                        if ($null -ne $Category) {
-                            $PSObject = [PSCustomObject]@{
-                                id = $Category.id
-                                displayName = $Category.displayName
-                            }
-                            $CategoryList.Add($PSObject) | Out-Null
-                        }
-                        else {
-                            Write-Warning -Message "Could not find category with name '$($CategoryNameItem)' or provided name resulted in multiple matches which is not supported"
-                        }
+                if ($PSBoundParameters.ContainsKey('CategoryName')) {
+                    $categories = Get-GraphAppCategory -DisplayName $CategoryName -ForWrite -StrictGraph:$StrictGraph
+                    $CategoryList = New-Object -TypeName System.Collections.ArrayList
+                    foreach ($category in $categories) {
+                        $null = $CategoryList.Add([pscustomobject]@{
+                            id          = $category.id
+                            displayName = $category.displayName
+                        })
                     }
                 }
 
@@ -472,7 +544,10 @@ function Add-IntuneWin32App {
                 }
 
                 # Validate that correct detection rules have been passed on command line, only 1 PowerShell script based detection rule is allowed
-                if (($DetectionRule.'@odata.type' -contains "#microsoft.graph.win32LobAppPowerShellScriptDetection") -and (@($DetectionRules).'@odata.type'.Count -gt 1)) {
+                if ($StrictGraph -and $DetectionRule.Count -gt 1 -and $DetectionRule.'@odata.type' -contains '#microsoft.graph.win32LobAppPowerShellScriptDetection') {
+                    throw 'Only one PowerShell script detection rule is supported.'
+                }
+                if (-not $StrictGraph -and ($DetectionRule.'@odata.type' -contains "#microsoft.graph.win32LobAppPowerShellScriptDetection") -and (@($DetectionRules).'@odata.type'.Count -gt 1)) {
                     Write-Warning -Message "Multiple PowerShell Script detection rules were detected, this is not a supported configuration"; break
                 }
 
@@ -503,8 +578,24 @@ function Add-IntuneWin32App {
 
                 # Create the Win32 app
                 Write-Verbose -Message "Attempting to create Win32 app using constructed body converted to JSON content"
-                $Win32MobileAppRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps" -Body ($Win32AppBody | ConvertTo-Json)
-                if ($Win32MobileAppRequest.'@odata.type' -notlike "#microsoft.graph.win32LobApp") {
+                $Win32MobileAppRequest = Invoke-MSGraphOperation @graphOptions -Post -RequireId -Resource "deviceAppManagement/mobileApps" -Body ($Win32AppBody | ConvertTo-Json)
+                # Save the ID before anything else can fail, including response type validation.
+                $appId = $Win32MobileAppRequest.id
+                if ($PSBoundParameters.ContainsKey('CreatedAppId') -and (Test-GraphResourceId -Id $appId)) {
+                    try {
+                        $CreatedAppId.Value = $appId
+                    }
+                    catch {
+                        # A caller's validation attributes can still reject the returned ID.
+                        $_.Exception.Data['CreatedAppId'] = $appId
+                        throw
+                    }
+                }
+                $appType = $Win32MobileAppRequest.'@odata.type'
+                if ($StrictGraph -and ($appType -isnot [string] -or $appType -ne '#microsoft.graph.win32LobApp')) {
+                    throw (Get-GraphErrorRecord -ErrorId GraphWriteOutcomeUnknown -Method POST -Detail 'Expected a Win32 app in the create response.')
+                }
+                if ($appType -notlike "#microsoft.graph.win32LobApp") {
                     Write-Warning -Message "Failed to create Win32 app using constructed body. Passing converted body as JSON to output."
                     Write-Warning -Message ($Win32AppBody | ConvertTo-Json); break
                 }
@@ -519,23 +610,24 @@ function Add-IntuneWin32App {
                                     "@odata.id" = "https://graph.microsoft.com/beta/deviceAppManagement/mobileAppCategories/$($CategoryItem.id)"
                                 }
                                 Write-Verbose -Message "Adding '$($CategoryItem.DisplayName)' reference to Win32 app with category ID: $($CategoryItem.id)"
-                                $Win32AppCategoryReference = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/categories/`$ref" -Body ($CategoryBodyTable | ConvertTo-Json)
+                                $null = Invoke-MSGraphOperation @graphOptions -Post -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/categories/`$ref" -Body ($CategoryBodyTable | ConvertTo-Json)
                             }
                         }
                     }
 
                     # Create Content Version for the Win32 app
                     Write-Verbose -Message "Attempting to create contentVersions resource for the Win32 app"
-                    $Win32MobileAppContentVersionRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions" -Body "{}"
+                    $Win32MobileAppContentVersionRequest = Invoke-MSGraphOperation @graphOptions -Post -RequireId -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions" -Body "{}"
                     if ([string]::IsNullOrEmpty($Win32MobileAppContentVersionRequest.id)) {
                         Write-Warning -Message "Failed to create contentVersions resource for Win32 app"
                     }
                     else {
                         Write-Verbose -Message "Successfully created contentVersions resource with ID: $($Win32MobileAppContentVersionRequest.id)"
 
-                        # Extract compressed .intunewin file to subfolder
-                        $SubFolderName = "Expand_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
-                        $IntuneWinFilePath = Expand-IntuneWin32AppCompressedFile -FilePath $FilePath -FileName $IntuneWinXMLMetaData.ApplicationInfo.FileName -FolderName $SubFolderName
+                        if (-not $StrictGraph) {
+                            $SubFolderName = "Expand_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
+                            $IntuneWinFilePath = Expand-IntuneWin32AppCompressedFile -FilePath $FilePath -FileName $IntuneWinXMLMetaData.ApplicationInfo.FileName -FolderName $SubFolderName
+                        }
                         if ($null -ne $IntuneWinFilePath) {
                             # Create a new file entry in Intune for the upload of the .intunewin file
                             Write-Verbose -Message "Constructing Win32 app content file body for uploading of .intunewin file"
@@ -543,13 +635,13 @@ function Add-IntuneWin32App {
                                 "@odata.type" = "#microsoft.graph.mobileAppContentFile"
                                 "name" = [System.IO.Path]::GetFileName($FilePath)
                                 "size" = [int64]$IntuneWinXMLMetaData.ApplicationInfo.UnencryptedContentSize
-                                "sizeEncrypted" = (Get-Item -Path $IntuneWinFilePath).Length
+                                "sizeEncrypted" = (Get-Item -LiteralPath $IntuneWinFilePath).Length
                                 "manifest" = $null
                                 "isDependency" = $false
                             }
 
                             # Create the contentVersions files resource
-                            $Win32MobileAppFileContentRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32MobileAppContentVersionRequest.id)/files" -Body ($Win32AppFileBody | ConvertTo-Json)
+                            $Win32MobileAppFileContentRequest = Invoke-MSGraphOperation @graphOptions -Post -RequireId -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32MobileAppContentVersionRequest.id)/files" -Body ($Win32AppFileBody | ConvertTo-Json)
                             if ([string]::IsNullOrEmpty($Win32MobileAppFileContentRequest.id)) {
                                 Write-Warning -Message "Failed to create Azure Storage blob for contentVersions/files resource for Win32 app"
                             }
@@ -557,37 +649,38 @@ function Add-IntuneWin32App {
                                 # Wait for the Win32 app file content URI to be created
                                 Write-Verbose -Message "Waiting for Intune service to process contentVersions/files request"
                                 $FilesUri = "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32MobileAppContentVersionRequest.id)/files/$($Win32MobileAppFileContentRequest.id)"
-                                $ContentVersionsFiles = Wait-IntuneWin32AppFileProcessing -Stage "AzureStorageUriRequest" -Resource $FilesUri
+                                $ContentVersionsFiles = Wait-IntuneWin32AppFileProcessing -StrictGraph:$StrictGraph -Stage "AzureStorageUriRequest" -Resource $FilesUri
 
                                 # Upload .intunewin file to Azure Storage blob
+                                $uploadOptions = @{
+                                    StorageUri  = $ContentVersionsFiles.azureStorageUri
+                                    FilePath    = $IntuneWinFilePath
+                                    Resource    = $FilesUri
+                                    StrictGraph = $StrictGraph
+                                }
                                 if ($PSBoundParameters["UseAzCopy"]) {
                                     $ContentSize = [System.Math]::Round($Win32AppFileBody.size / 1MB, 2)
                                     if ($ContentSize -lt 100) {
                                         Write-Verbose -Message "Content size is less than 100MB, falling back to using native method for file transfer"
-                                        Invoke-AzureStorageBlobUpload -StorageUri $ContentVersionsFiles.azureStorageUri -FilePath $IntuneWinFilePath -Resource $FilesUri
+                                        Invoke-AzureStorageBlobUpload @uploadOptions
                                     }
                                     else {
                                         try {
+                                            if ($StrictGraph) { $uploadOptions.AzCopyPath = $azCopyPath }
                                             Write-Verbose -Message "Using AzCopy.exe method for file transfer"
-                                            $SplatArgs = @{
-                                                StorageUri = $ContentVersionsFiles.azureStorageUri
-                                                FilePath = $IntuneWinFilePath
-                                                Resource = $FilesUri
-                                                WindowStyle = $AzCopyWindowStyle
-                                                ErrorAction = "Stop"
-                                            }
-                                            Invoke-AzureCopyUtility @SplatArgs
+                                            Invoke-AzureCopyUtility @uploadOptions -WindowStyle $AzCopyWindowStyle -ErrorAction Stop
                                         }
                                         catch [System.Exception] {
+                                            if ($StrictGraph) { throw }
                                             Write-Verbose -Message "AzCopy.exe transfer method failed with exception message: $($_.Exception.Message)"
                                             Write-Verbose -Message "Falling back to native method"
-                                            Invoke-AzureStorageBlobUpload -StorageUri $ContentVersionsFiles.azureStorageUri -FilePath $IntuneWinFilePath -Resource $FilesUri
+                                            Invoke-AzureStorageBlobUpload @uploadOptions
                                         }
                                     }
                                 }
                                 else {
                                     Write-Verbose -Message "Using native method for file transfer"
-                                    Invoke-AzureStorageBlobUpload -StorageUri $ContentVersionsFiles.azureStorageUri -FilePath $IntuneWinFilePath -Resource $FilesUri
+                                    Invoke-AzureStorageBlobUpload @uploadOptions
                                 }
 
                                 # Retrieve encryption meta data from .intunewin file
@@ -606,11 +699,11 @@ function Add-IntuneWin32App {
 
                                 # Create file commit request
                                 $CommitResource = "mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32MobileAppContentVersionRequest.id)/files/$($Win32MobileAppFileContentRequest.id)/commit"
-                                $Win32AppFileCommitRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/$($CommitResource)" -Body ($IntuneWinFileEncryptionInfo | ConvertTo-Json)
+                                $null = Invoke-MSGraphOperation @graphOptions -Post -Resource "deviceAppManagement/$($CommitResource)" -Body ($IntuneWinFileEncryptionInfo | ConvertTo-Json)
 
                                 # Wait for Intune service to process the commit file request
                                 Write-Verbose -Message "Waiting for Intune service to process the commit file request"
-                                $CommitFileRequest = Wait-IntuneWin32AppFileProcessing -Stage "CommitFile" -Resource $FilesUri
+                                $CommitFileRequest = Wait-IntuneWin32AppFileProcessing -StrictGraph:$StrictGraph -Stage "CommitFile" -Resource $FilesUri
 
                                 switch ($CommitFileRequest.uploadState) {
                                     "commitFileFailed" {
@@ -626,28 +719,34 @@ function Add-IntuneWin32App {
                                             "@odata.type" = "#microsoft.graph.win32LobApp"
                                             "committedContentVersion" = $Win32MobileAppContentVersionRequest.id
                                         }
-                                        $Win32AppFileCommitBodyRequest = Invoke-MSGraphOperation -Patch -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)" -Body ($Win32AppFileCommitBody | ConvertTo-Json)
+                                        $null = Invoke-MSGraphOperation @graphOptions -Patch -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)" -Body ($Win32AppFileCommitBody | ConvertTo-Json)
 
                                         # Handle return output
                                         Write-Verbose -Message "Successfully created Win32 app and committed file content to Azure Storage blob"
-                                        $Win32MobileAppRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)"
+                                        $Win32MobileAppRequest = Get-GraphWin32App -ID $appId -StrictGraph:$StrictGraph
+                                        if ($StrictGraph -and ($Win32MobileAppRequest.committedContentVersion -isnot [string] -or
+                                            $Win32MobileAppRequest.committedContentVersion -ne $Win32MobileAppContentVersionRequest.id)) {
+                                            throw (Get-GraphErrorRecord -ErrorId GraphResponseInvalid -Method GET -Detail 'Could not verify the committed app content version.')
+                                        }
                                         Write-Output -InputObject $Win32MobileAppRequest
                                     }
                                 }
                             }
 
-                            try {
-                                # Cleanup extracted .intunewin file in Extract folder
-                                Remove-Item -Path (Split-Path -Path $IntuneWinFilePath -Parent) -Recurse -Force -Confirm:$false | Out-Null
-                            }
-                            catch [System.Exception] {
-                                # Fallback method if OneDrive's Files On Demand feature is blocking access
-                                $FileItems = Get-ChildItem -LiteralPath $IntuneWinFilePath -Recurse
-                                foreach ($FileItem in $FileItems) {
-                                    $FileItem.Delete()
+                            if (-not $StrictGraph) {
+                                try {
+                                    # Cleanup extracted .intunewin file in Extract folder
+                                    Remove-Item -Path (Split-Path -Path $IntuneWinFilePath -Parent) -Recurse -Force -Confirm:$false | Out-Null
                                 }
-                                $ParentItem = Get-Item -LiteralPath $IntuneWinFilePath
-                                $ParentItem.Delete($true)
+                                catch [System.Exception] {
+                                    # Fallback method if OneDrive's Files On Demand feature is blocking access
+                                    $FileItems = Get-ChildItem -LiteralPath $IntuneWinFilePath -Recurse
+                                    foreach ($FileItem in $FileItems) {
+                                        $FileItem.Delete()
+                                    }
+                                    $ParentItem = Get-Item -LiteralPath $IntuneWinFilePath
+                                    $ParentItem.Delete($true)
+                                }
                             }
                         }
                     }
@@ -655,7 +754,22 @@ function Add-IntuneWin32App {
             }
         }
         catch [System.Exception] {
+            if ($StrictGraph -and $appId) { $_.Exception.Data['CreatedAppId'] = $appId }
+            if ($StrictGraph -or $_.Exception.Data.Contains('CreatedAppId')) { throw }
             Write-Warning -Message "An error occurred while creating the Win32 application. Error message: $($_.Exception.Message)"
+        }
+        finally {
+            # Strict calls may terminate anywhere between extraction and the final read.
+            if ($extractionFolder) {
+                try {
+                    if (Test-Path -LiteralPath $extractionFolder) {
+                        Remove-Item -LiteralPath $extractionFolder -Recurse -Force -Confirm:$false -ErrorAction Stop
+                    }
+                }
+                catch {
+                    Write-Warning -Message "Could not remove temporary folder '$extractionFolder'." -WarningAction Continue
+                }
+            }
         }
     }
 }
