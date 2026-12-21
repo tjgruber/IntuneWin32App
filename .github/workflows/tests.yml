@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare Pester
         run: |
           #Requires -Version 7.6
@@ -36,7 +36,7 @@ jobs:
           $env:PSModulePath = $modules + [IO.Path]::PathSeparator + $env:PSModulePath
           $inventory = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'cases.txt'
           ./Tests/Invoke-Tests.ps1 -PesterVersion $env:PESTER_VERSION -InventoryPath $inventory
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cases-${{ matrix.os }}
           path: ${{ runner.temp }}/cases.txt
@@ -46,7 +46,7 @@ jobs:
     needs: tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cases-*
       - name: Compare test inventories across hosts
