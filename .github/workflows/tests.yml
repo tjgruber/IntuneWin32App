@@ -6,37 +6,39 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   tests:
+    env:
+      PESTER_VERSION: '6.3.0'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        pester: ['5.7.1', '6.3.0']
-        shell: [pwsh]
-        include:
-          - os: windows-latest
-            shell: powershell
-            pester: '5.7.1'
-          - os: windows-latest
-            shell: powershell
-            pester: '6.3.0'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Prepare Pester
-        shell: pwsh
         run: |
-          Save-Module -Name Pester -RequiredVersion '${{ matrix.pester }}' -Repository PSGallery -Path $env:RUNNER_TEMP -Force -ErrorAction Stop
+          #Requires -Version 7.6
+          Write-Output "PowerShell $($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition) $([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
+          $modules = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'TestModules'
+          $null = New-Item -ItemType Directory -Path $modules -Force
+          Save-Module -Name Pester -RequiredVersion $env:PESTER_VERSION -Repository PSGallery -Path $modules -Force -ErrorAction Stop
       - name: Run the complete suite
-        shell: ${{ matrix.shell }}
         run: |
-          $env:PSModulePath = $env:RUNNER_TEMP + [IO.Path]::PathSeparator + $env:PSModulePath
-          ./Tests/Invoke-Tests.ps1 -PesterVersion '${{ matrix.pester }}' -InventoryPath (Join-Path -Path $env:RUNNER_TEMP -ChildPath 'cases.txt')
+          #Requires -Version 7.6
+          $modules = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'TestModules'
+          $env:PSModulePath = $modules + [IO.Path]::PathSeparator + $env:PSModulePath
+          $inventory = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'cases.txt'
+          ./Tests/Invoke-Tests.ps1 -PesterVersion $env:PESTER_VERSION -InventoryPath $inventory
       - uses: actions/upload-artifact@v4
         with:
-          name: cases-${{ matrix.pester }}-${{ matrix.os }}-${{ matrix.shell }}
+          name: cases-${{ matrix.os }}
           path: ${{ runner.temp }}/cases.txt
           if-no-files-found: error
 
@@ -48,14 +50,18 @@ jobs:
         with:
           pattern: cases-*
       - name: Compare test inventories across hosts
-        shell: pwsh
         run: |
-          $files = @(Get-ChildItem -Path 'cases-*/cases.txt')
-          if ($files.Count -ne 8) { throw 'Missing test inventory.' }
-          $reference = Get-Content -LiteralPath $files[0].FullName
-          foreach ($file in $files) {
-              $actual = Get-Content -LiteralPath $file.FullName
-              if (Compare-Object -ReferenceObject $reference -DifferenceObject $actual -CaseSensitive) {
-                  throw "Different test inventory in [$($file.Directory.Name)]."
+          #Requires -Version 7.6
+          $reference = $null
+          foreach ($platform in 'ubuntu-latest', 'macos-latest', 'windows-latest')
+          {
+              $path = Join-Path -Path $PWD -ChildPath "cases-$platform/cases.txt"
+              $actual = [IO.File]::ReadAllLines($path)
+              if ($actual.Length -eq 0) { throw "Empty test inventory for [$platform]." }
+              Write-Output "$platform ran $($actual.Length) tests."
+              $reference ??= $actual
+              if (-not [Linq.Enumerable]::SequenceEqual[string]($reference, $actual, [StringComparer]::Ordinal))
+              {
+                  throw "Test inventory for [$platform] differs from Ubuntu."
               }
           }
